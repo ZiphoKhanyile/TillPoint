@@ -1,0 +1,520 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TillPoint — Reports</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="components/components.css" />
+<style>
+  .report-tabs { display: flex; gap: 6px; margin-bottom: 18px; flex-wrap: wrap; }
+  .report-tab {
+    font-size: 13px; padding: 8px 14px; border-radius: var(--radius);
+    border: 1px solid var(--border); background: var(--panel); color: var(--text-muted); cursor: pointer;
+  }
+  .report-tab.active { background: var(--slate); border-color: var(--slate); color: #fff; font-weight: 500; }
+
+  .report-controls {
+    display: flex; align-items: end; gap: 14px; margin-bottom: 20px; flex-wrap: wrap;
+    padding-bottom: 16px; border-bottom: 2px dashed var(--border);
+  }
+  .report-controls .field { margin-bottom: 0; }
+  .report-controls .field label { font-size: 12px; }
+  .report-controls input { width: auto; }
+  .report-actions { display: flex; gap: 8px; margin-left: auto; }
+
+  .stmt-table { width: 100%; border-collapse: collapse; font-size: 13.5px; margin-bottom: 22px; }
+  .stmt-table td { padding: 6px 4px; }
+  .stmt-table td.amt { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .stmt-table tr.indent td:first-child { padding-left: 18px; color: var(--text-muted); }
+  .stmt-table tr.subtotal td { border-top: 1px solid var(--border); font-weight: 600; padding-top: 8px; }
+  .stmt-table tr.grand-total td { border-top: 2px solid var(--ink); font-weight: 700; font-size: 15px; padding-top: 10px; }
+  .stmt-section-title { font-family: var(--font-display); font-size: 14px; margin: 18px 0 8px; }
+  .balance-check {
+    margin-top: 10px; padding: 8px 12px; border-radius: var(--radius); font-size: 12.5px;
+    background: var(--canvas); border: 1px solid var(--border); display: inline-block;
+  }
+  .balance-check.ok { color: var(--success); }
+  .balance-check.off { color: var(--danger); }
+
+  .summary-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .summary-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; }
+  .summary-card .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); margin-bottom: 6px; }
+  .summary-card .value { font-family: var(--font-mono); font-size: 20px; font-weight: 700; }
+
+  #report-print-area { display: none; }
+
+  @media print {
+    body * { visibility: hidden; }
+    #report-print-area, #report-print-area * { visibility: visible; }
+    #report-print-area { display: block; position: absolute; top: 0; left: 0; width: 100%; padding: 20px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="report-print-area"></div>
+
+<script type="module">
+  import { requireAuth, supabase, formatZAR, formatDate } from './lib/supabase.js';
+  import { mountAppShell } from './components/navbar.js';
+  import { showToast } from './components/toast.js';
+  import { renderTable, statusBadge } from './components/table.js';
+
+  let profile, content, businessSettings;
+  let activeTab = 'daily';
+
+  const today = new Date().toISOString().slice(0, 10);
+  const currentYear = new Date().getFullYear();
+  const yearStart = `${currentYear}-01-01`;
+  const yearEnd = today.slice(0, 4) === String(currentYear) ? today : `${currentYear}-12-31`;
+
+  let dailyDate = today;
+  let incomeRange = { start: yearStart, end: yearEnd };
+  let balanceAsOf = today;
+  let cashFlowRange = { start: yearStart, end: yearEnd };
+
+  const TABS = [
+    { key: 'daily', label: 'Daily / Shift Summary' },
+    { key: 'income', label: 'Income Statement' },
+    { key: 'balance', label: 'Balance Sheet' },
+    { key: 'cashflow', label: 'Cash Flow' }
+  ];
+
+  (async function init() {
+    profile = await requireAuth(['manager']);
+    if (!profile) return;
+
+    content = await mountAppShell({ profile, pageTitle: 'Reports', activeKey: 'reports' });
+    const { data: bs } = await supabase.from('business_settings').select('*').single();
+    businessSettings = bs;
+
+    render();
+  })();
+
+  function render() {
+    content.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1>Reports</h1>
+          <div class="page-subtitle">Financial year: ${currentYear} (1 Jan – 31 Dec)</div>
+        </div>
+      </div>
+      <div class="report-tabs" id="report-tabs">
+        ${TABS.map(t => `<button type="button" class="report-tab${t.key === activeTab ? ' active' : ''}" data-tab="${t.key}">${t.label}</button>`).join('')}
+      </div>
+      <div id="report-body"></div>
+    `;
+
+    document.getElementById('report-tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.report-tab');
+      if (!btn) return;
+      activeTab = btn.dataset.tab;
+      render();
+    });
+
+    if (activeTab === 'daily') renderDailyTab();
+    else if (activeTab === 'income') renderIncomeTab();
+    else if (activeTab === 'balance') renderBalanceTab();
+    else if (activeTab === 'cashflow') renderCashFlowTab();
+  }
+
+  // =====================================================================
+  // Shared helpers
+  // =====================================================================
+
+  function downloadCSV(filename, headers, rows) {
+    const escape = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csv = [headers.map(escape).join(','), ...rows.map(r => r.map(escape).join(','))].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  function printReport(titleHTML, bodyHTML) {
+    document.getElementById('report-print-area').innerHTML = `
+      <div style="font-family: 'IBM Plex Sans', sans-serif;">
+        <h2 style="font-family:'Space Grotesk',sans-serif; margin-bottom:2px;">${businessSettings.business_name || 'TillPoint'}</h2>
+        <div style="color:#666; font-size:13px; margin-bottom:16px;">${titleHTML}</div>
+        ${bodyHTML}
+      </div>
+    `;
+    window.print();
+  }
+
+  /** account code -> { debit, credit, name, type } for a filtered set of ledger_entries */
+  function aggregateByAccount(entries) {
+    const map = {};
+    for (const e of entries) {
+      const code = e.chart_of_accounts.code;
+      if (!map[code]) map[code] = { name: e.chart_of_accounts.name, type: e.chart_of_accounts.type, debit: 0, credit: 0 };
+      map[code].debit += Number(e.debit);
+      map[code].credit += Number(e.credit);
+    }
+    return map;
+  }
+
+  // =====================================================================
+  // 1. Daily / Shift Summary
+  // =====================================================================
+
+  async function renderDailyTab() {
+    const body = document.getElementById('report-body');
+    body.innerHTML = `
+      <div class="report-controls">
+        <div class="field"><label for="daily-date">Date</label><input type="date" id="daily-date" value="${dailyDate}" max="${today}" /></div>
+        <div class="report-actions">
+          <button class="btn btn-secondary" id="print-btn">Print</button>
+        </div>
+      </div>
+      <div id="daily-content">Loading…</div>
+    `;
+    document.getElementById('daily-date').addEventListener('change', (e) => { dailyDate = e.target.value; renderDailyTab(); });
+    document.getElementById('print-btn').addEventListener('click', () => printDaily());
+
+    const dayStart = `${dailyDate}T00:00:00`;
+    const dayEnd = new Date(new Date(dailyDate + 'T00:00:00').getTime() + 86400000).toISOString();
+
+    const [{ data: shifts }, { data: sales }] = await Promise.all([
+      supabase.from('shifts').select('*, profiles(full_name)').gte('opened_at', dayStart).lt('opened_at', dayEnd).order('opened_at'),
+      supabase.from('sales').select('*, sale_items(qty, line_total, products(name, categories(name)))').eq('date', dailyDate).eq('status', 'completed')
+    ]);
+
+    const categoryTotals = {};
+    const paymentTotals = { cash: 0, card: 0, on_account: 0 };
+    let grandTotal = 0;
+
+    for (const sale of sales || []) {
+      paymentTotals[sale.payment_method] = (paymentTotals[sale.payment_method] || 0) + Number(sale.total);
+      grandTotal += Number(sale.total);
+      for (const item of sale.sale_items || []) {
+        const catName = item.products?.categories?.name || 'Uncategorized';
+        categoryTotals[catName] = (categoryTotals[catName] || 0) + Number(item.line_total);
+      }
+    }
+
+    const contentEl = document.getElementById('daily-content');
+    contentEl.innerHTML = `
+      <div class="summary-cards">
+        <div class="summary-card"><div class="label">Total sales</div><div class="value">${formatZAR(grandTotal)}</div></div>
+        <div class="summary-card"><div class="label">Transactions</div><div class="value">${(sales || []).length}</div></div>
+        <div class="summary-card"><div class="label">Shifts</div><div class="value">${(shifts || []).length}</div></div>
+      </div>
+
+      <h3 class="section-title" style="font-size:14px; margin-bottom:10px;">Sales by category</h3>
+      <div class="panel" id="cat-table" style="margin-bottom:20px;"></div>
+
+      <h3 class="section-title" style="font-size:14px; margin-bottom:10px;">Payment method split</h3>
+      <div class="panel" id="pay-table" style="margin-bottom:20px;"></div>
+
+      <h3 class="section-title" style="font-size:14px; margin-bottom:10px;">Shifts &amp; till variances</h3>
+      <div class="panel" id="shift-table"></div>
+    `;
+
+    renderTable(document.getElementById('cat-table'),
+      [{ key: 'category', label: 'Category' }, { key: 'total', label: 'Total', align: 'right', render: formatZAR }],
+      Object.entries(categoryTotals).map(([category, total]) => ({ category, total })),
+      { emptyMessage: 'No sales that day.' });
+
+    renderTable(document.getElementById('pay-table'),
+      [{ key: 'method', label: 'Method' }, { key: 'total', label: 'Total', align: 'right', render: formatZAR }],
+      Object.entries(paymentTotals).filter(([, v]) => v > 0).map(([method, total]) => ({ method: method.replace('_', ' '), total })),
+      { emptyMessage: 'No sales that day.' });
+
+    renderTable(document.getElementById('shift-table'), [
+      { key: 'profiles', label: 'Cashier', render: v => v?.full_name || '—' },
+      { key: 'opening_float', label: 'Float', align: 'right', render: formatZAR },
+      { key: 'counted_cash', label: 'Counted', align: 'right', render: v => v == null ? '—' : formatZAR(v) },
+      { key: 'variance', label: 'Variance', align: 'right', render: v => v == null ? '—' : formatZAR(v) },
+      { key: 'status', label: 'Status', render: statusBadge }
+    ], shifts || [], { emptyMessage: 'No shifts opened that day.' });
+
+    window._dailyPrintData = { categoryTotals, paymentTotals, shifts: shifts || [], grandTotal, count: (sales || []).length };
+  }
+
+  function printDaily() {
+    const { categoryTotals, paymentTotals, shifts, grandTotal, count } = window._dailyPrintData;
+    const html = `
+      <p><strong>Daily / Shift Summary — ${formatDate(dailyDate)}</strong></p>
+      <p>Total sales: ${formatZAR(grandTotal)} across ${count} transaction(s)</p>
+      <h4>Sales by category</h4>
+      <table style="width:100%; border-collapse:collapse; font-size:13px;">
+        ${Object.entries(categoryTotals).map(([c, t]) => `<tr><td style="padding:3px 0;">${c}</td><td style="text-align:right;">${formatZAR(t)}</td></tr>`).join('')}
+      </table>
+      <h4>Payment methods</h4>
+      <table style="width:100%; border-collapse:collapse; font-size:13px;">
+        ${Object.entries(paymentTotals).filter(([, v]) => v > 0).map(([m, t]) => `<tr><td style="padding:3px 0;">${m.replace('_', ' ')}</td><td style="text-align:right;">${formatZAR(t)}</td></tr>`).join('')}
+      </table>
+      <h4>Shifts</h4>
+      <table style="width:100%; border-collapse:collapse; font-size:13px;">
+        <tr><th style="text-align:left;">Cashier</th><th style="text-align:right;">Float</th><th style="text-align:right;">Counted</th><th style="text-align:right;">Variance</th></tr>
+        ${shifts.map(s => `<tr><td>${s.profiles?.full_name || '—'}</td><td style="text-align:right;">${formatZAR(s.opening_float)}</td><td style="text-align:right;">${s.counted_cash == null ? '—' : formatZAR(s.counted_cash)}</td><td style="text-align:right;">${s.variance == null ? '—' : formatZAR(s.variance)}</td></tr>`).join('')}
+      </table>
+    `;
+    printReport(`Daily / Shift Summary — ${formatDate(dailyDate)}`, html);
+  }
+
+  // =====================================================================
+  // 2. Income Statement
+  // =====================================================================
+
+  async function renderIncomeTab() {
+    const body = document.getElementById('report-body');
+    body.innerHTML = `
+      <div class="report-controls">
+        <div class="field"><label for="inc-start">From</label><input type="date" id="inc-start" value="${incomeRange.start}" max="${today}" /></div>
+        <div class="field"><label for="inc-end">To</label><input type="date" id="inc-end" value="${incomeRange.end}" max="${today}" /></div>
+        <div class="report-actions">
+          <button class="btn btn-secondary" id="csv-btn">Export CSV</button>
+          <button class="btn btn-secondary" id="print-btn">Print</button>
+        </div>
+      </div>
+      <div id="income-content">Loading…</div>
+    `;
+    document.getElementById('inc-start').addEventListener('change', (e) => { incomeRange.start = e.target.value; renderIncomeTab(); });
+    document.getElementById('inc-end').addEventListener('change', (e) => { incomeRange.end = e.target.value; renderIncomeTab(); });
+
+    const { data: entries, error } = await supabase
+      .from('ledger_entries')
+      .select('debit, credit, chart_of_accounts(code, name, type)')
+      .gte('date', incomeRange.start)
+      .lte('date', incomeRange.end);
+
+    if (error) { showToast(error.message, 'error'); return; }
+
+    const byAccount = aggregateByAccount(entries || []);
+
+    const sales = byAccount['4000'] ? byAccount['4000'].credit - byAccount['4000'].debit : 0;
+    const cogs = byAccount['5000'] ? byAccount['5000'].debit - byAccount['5000'].credit : 0;
+    const grossProfit = sales - cogs;
+
+    const opexLines = Object.entries(byAccount)
+      .filter(([code, acc]) => acc.type === 'expense' && code !== '5000')
+      .map(([code, acc]) => ({ code, name: acc.name, amount: acc.debit - acc.credit }))
+      .filter(l => l.amount !== 0)
+      .sort((a, b) => a.code.localeCompare(b.code));
+    const totalOpex = opexLines.reduce((sum, l) => sum + l.amount, 0);
+    const profitBeforeTax = grossProfit - totalOpex;
+
+    const contentEl = document.getElementById('income-content');
+    contentEl.innerHTML = `
+      <table class="stmt-table">
+        <tr><td>Sales</td><td class="amt">${formatZAR(sales)}</td></tr>
+        <tr class="indent"><td>Less: Cost of Sales</td><td class="amt">(${formatZAR(cogs)})</td></tr>
+        <tr class="subtotal"><td>Gross Profit</td><td class="amt">${formatZAR(grossProfit)}</td></tr>
+      </table>
+      <div class="stmt-section-title">Operating Expenses</div>
+      <table class="stmt-table">
+        ${opexLines.map(l => `<tr class="indent"><td>${l.name}</td><td class="amt">${formatZAR(l.amount)}</td></tr>`).join('') || '<tr class="indent"><td>No expenses in this period</td><td class="amt">—</td></tr>'}
+        <tr class="subtotal"><td>Total Operating Expenses</td><td class="amt">${formatZAR(totalOpex)}</td></tr>
+        <tr class="grand-total"><td>Profit Before Tax</td><td class="amt">${formatZAR(profitBeforeTax)}</td></tr>
+      </table>
+    `;
+
+    document.getElementById('csv-btn').addEventListener('click', () => {
+      const rows = [
+        ['Sales', sales], ['Cost of Sales', -cogs], ['Gross Profit', grossProfit],
+        ...opexLines.map(l => [l.name, -l.amount]),
+        ['Total Operating Expenses', -totalOpex], ['Profit Before Tax', profitBeforeTax]
+      ];
+      downloadCSV(`income-statement-${incomeRange.start}-to-${incomeRange.end}.csv`, ['Line', 'Amount (ZAR)'], rows);
+    });
+
+    document.getElementById('print-btn').addEventListener('click', () => {
+      printReport(`Income Statement — ${formatDate(incomeRange.start)} to ${formatDate(incomeRange.end)}`, contentEl.innerHTML);
+    });
+  }
+
+  // =====================================================================
+  // 3. Balance Sheet
+  // =====================================================================
+
+  async function renderBalanceTab() {
+    const body = document.getElementById('report-body');
+    body.innerHTML = `
+      <div class="report-controls">
+        <div class="field"><label for="bal-asof">As of</label><input type="date" id="bal-asof" value="${balanceAsOf}" max="${today}" /></div>
+        <div class="report-actions">
+          <button class="btn btn-secondary" id="csv-btn">Export CSV</button>
+          <button class="btn btn-secondary" id="print-btn">Print</button>
+        </div>
+      </div>
+      <div id="balance-content">Loading…</div>
+    `;
+    document.getElementById('bal-asof').addEventListener('change', (e) => { balanceAsOf = e.target.value; renderBalanceTab(); });
+
+    const { data: entries, error } = await supabase
+      .from('ledger_entries')
+      .select('debit, credit, chart_of_accounts(code, name, type)')
+      .lte('date', balanceAsOf);
+
+    if (error) { showToast(error.message, 'error'); return; }
+
+    const byAccount = aggregateByAccount(entries || []);
+    const bal = code => byAccount[code] ? byAccount[code].debit - byAccount[code].credit : 0;
+    const balCredit = code => byAccount[code] ? byAccount[code].credit - byAccount[code].debit : 0;
+
+    const cash = bal('1000'), bank = bal('1010'), debtors = bal('1100'), inventory = bal('1200');
+    const totalAssets = cash + bank + debtors + inventory;
+
+    const creditors = balCredit('2000'), vatPayable = balCredit('2100');
+    const totalLiabilities = creditors + vatPayable;
+
+    const shareCapital = balCredit('3000'), retainedEarnings = balCredit('3100');
+
+    let currentEarnings = 0;
+    for (const [code, acc] of Object.entries(byAccount)) {
+      if (acc.type === 'income') currentEarnings += acc.credit - acc.debit;
+      if (acc.type === 'expense') currentEarnings -= acc.debit - acc.credit;
+    }
+    const totalEquity = shareCapital + retainedEarnings + currentEarnings;
+
+    const balanced = Math.abs(totalAssets - (totalLiabilities + totalEquity)) < 0.02;
+
+    const contentEl = document.getElementById('balance-content');
+    contentEl.innerHTML = `
+      <div class="stmt-section-title">Assets</div>
+      <table class="stmt-table">
+        <tr class="indent"><td>Cash on Hand</td><td class="amt">${formatZAR(cash)}</td></tr>
+        <tr class="indent"><td>Bank Account</td><td class="amt">${formatZAR(bank)}</td></tr>
+        <tr class="indent"><td>Trade Debtors</td><td class="amt">${formatZAR(debtors)}</td></tr>
+        <tr class="indent"><td>Inventory</td><td class="amt">${formatZAR(inventory)}</td></tr>
+        <tr class="subtotal"><td>Total Assets</td><td class="amt">${formatZAR(totalAssets)}</td></tr>
+      </table>
+
+      <div class="stmt-section-title">Liabilities</div>
+      <table class="stmt-table">
+        <tr class="indent"><td>Trade Creditors</td><td class="amt">${formatZAR(creditors)}</td></tr>
+        <tr class="indent"><td>VAT Payable</td><td class="amt">${formatZAR(vatPayable)}</td></tr>
+        <tr class="subtotal"><td>Total Liabilities</td><td class="amt">${formatZAR(totalLiabilities)}</td></tr>
+      </table>
+
+      <div class="stmt-section-title">Equity</div>
+      <table class="stmt-table">
+        <tr class="indent"><td>Share Capital</td><td class="amt">${formatZAR(shareCapital)}</td></tr>
+        <tr class="indent"><td>Retained Earnings (opening)</td><td class="amt">${formatZAR(retainedEarnings)}</td></tr>
+        <tr class="indent"><td>Current Earnings</td><td class="amt">${formatZAR(currentEarnings)}</td></tr>
+        <tr class="subtotal"><td>Total Equity</td><td class="amt">${formatZAR(totalEquity)}</td></tr>
+        <tr class="grand-total"><td>Total Liabilities + Equity</td><td class="amt">${formatZAR(totalLiabilities + totalEquity)}</td></tr>
+      </table>
+
+      <div class="balance-check ${balanced ? 'ok' : 'off'}">
+        ${balanced ? '✓ Balanced — Assets equal Liabilities + Equity' : '⚠ Out of balance by ' + formatZAR(totalAssets - (totalLiabilities + totalEquity)) + ' — check opening balances and ledger entries'}
+      </div>
+    `;
+
+    document.getElementById('csv-btn').addEventListener('click', () => {
+      const rows = [
+        ['Cash on Hand', cash], ['Bank Account', bank], ['Trade Debtors', debtors], ['Inventory', inventory], ['Total Assets', totalAssets],
+        ['Trade Creditors', creditors], ['VAT Payable', vatPayable], ['Total Liabilities', totalLiabilities],
+        ['Share Capital', shareCapital], ['Retained Earnings (opening)', retainedEarnings], ['Current Earnings', currentEarnings], ['Total Equity', totalEquity]
+      ];
+      downloadCSV(`balance-sheet-${balanceAsOf}.csv`, ['Line', 'Amount (ZAR)'], rows);
+    });
+
+    document.getElementById('print-btn').addEventListener('click', () => {
+      printReport(`Balance Sheet — as of ${formatDate(balanceAsOf)}`, contentEl.innerHTML);
+    });
+  }
+
+  // =====================================================================
+  // 4. Cash Flow Statement
+  // =====================================================================
+
+  const CASH_FLOW_LABELS = {
+    sale: 'Cash received from sales',
+    refund: 'Cash refunded to customers',
+    purchase: 'Cash paid to suppliers',
+    expense: 'Cash paid for expenses'
+  };
+
+  async function renderCashFlowTab() {
+    const body = document.getElementById('report-body');
+    body.innerHTML = `
+      <div class="report-controls">
+        <div class="field"><label for="cf-start">From</label><input type="date" id="cf-start" value="${cashFlowRange.start}" max="${today}" /></div>
+        <div class="field"><label for="cf-end">To</label><input type="date" id="cf-end" value="${cashFlowRange.end}" max="${today}" /></div>
+        <div class="report-actions">
+          <button class="btn btn-secondary" id="csv-btn">Export CSV</button>
+          <button class="btn btn-secondary" id="print-btn">Print</button>
+        </div>
+      </div>
+      <div id="cashflow-content">Loading…</div>
+    `;
+    document.getElementById('cf-start').addEventListener('change', (e) => { cashFlowRange.start = e.target.value; renderCashFlowTab(); });
+    document.getElementById('cf-end').addEventListener('change', (e) => { cashFlowRange.end = e.target.value; renderCashFlowTab(); });
+
+    const { data: accounts } = await supabase.from('chart_of_accounts').select('id, code').in('code', ['1000', '1010']);
+    const cashAccountIds = (accounts || []).map(a => a.id);
+
+    const { data: entries, error } = await supabase
+      .from('ledger_entries')
+      .select('debit, credit, source_type')
+      .in('account_id', cashAccountIds)
+      .gte('date', cashFlowRange.start)
+      .lte('date', cashFlowRange.end);
+
+    if (error) { showToast(error.message, 'error'); return; }
+
+    const bySource = {};
+    for (const e of entries || []) {
+      const key = e.source_type || 'other';
+      bySource[key] = (bySource[key] || 0) + (Number(e.debit) - Number(e.credit));
+    }
+
+    const operatingKeys = ['sale', 'refund', 'purchase', 'expense'];
+    const operatingLines = operatingKeys.filter(k => bySource[k]).map(k => ({ label: CASH_FLOW_LABELS[k], amount: bySource[k] }));
+    const netOperating = operatingLines.reduce((sum, l) => sum + l.amount, 0);
+
+    const openingAdjustment = bySource['opening_balance'] || 0;
+
+    const contentEl = document.getElementById('cashflow-content');
+    contentEl.innerHTML = `
+      <div class="stmt-section-title">Operating Activities</div>
+      <table class="stmt-table">
+        ${operatingLines.map(l => `<tr class="indent"><td>${l.label}</td><td class="amt">${formatZAR(l.amount)}</td></tr>`).join('') || '<tr class="indent"><td>No cash movement this period</td><td class="amt">—</td></tr>'}
+        <tr class="subtotal"><td>Net Cash from Operating Activities</td><td class="amt">${formatZAR(netOperating)}</td></tr>
+      </table>
+
+      <div class="stmt-section-title">Investing Activities</div>
+      <table class="stmt-table">
+        <tr class="indent"><td>Not currently tracked in TillPoint</td><td class="amt">${formatZAR(0)}</td></tr>
+        <tr class="subtotal"><td>Net Cash from Investing Activities</td><td class="amt">${formatZAR(0)}</td></tr>
+      </table>
+
+      <div class="stmt-section-title">Financing Activities</div>
+      <table class="stmt-table">
+        <tr class="indent"><td>Not currently tracked in TillPoint</td><td class="amt">${formatZAR(0)}</td></tr>
+        <tr class="subtotal"><td>Net Cash from Financing Activities</td><td class="amt">${formatZAR(0)}</td></tr>
+      </table>
+
+      <table class="stmt-table">
+        <tr class="grand-total"><td>Net Change in Cash</td><td class="amt">${formatZAR(netOperating)}</td></tr>
+      </table>
+      ${openingAdjustment ? `<div class="field-hint">Excludes ${formatZAR(openingAdjustment)} from opening balance setup, shown separately from period cash flow.</div>` : ''}
+    `;
+
+    document.getElementById('csv-btn').addEventListener('click', () => {
+      const rows = [
+        ...operatingLines.map(l => [l.label, l.amount]),
+        ['Net Cash from Operating Activities', netOperating],
+        ['Net Cash from Investing Activities', 0],
+        ['Net Cash from Financing Activities', 0],
+        ['Net Change in Cash', netOperating]
+      ];
+      downloadCSV(`cash-flow-${cashFlowRange.start}-to-${cashFlowRange.end}.csv`, ['Line', 'Amount (ZAR)'], rows);
+    });
+
+    document.getElementById('print-btn').addEventListener('click', () => {
+      printReport(`Cash Flow Statement — ${formatDate(cashFlowRange.start)} to ${formatDate(cashFlowRange.end)}`, contentEl.innerHTML);
+    });
+  }
+</script>
+
+</body>
+</html>

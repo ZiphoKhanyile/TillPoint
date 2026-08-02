@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TillPoint — Customers</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="components/components.css" />
+<style>
+  .over-limit { color: var(--danger); font-weight: 600; }
+</style>
+</head>
+<body>
+
+<script type="module">
+  import { requireAuth, supabase, formatZAR } from './lib/supabase.js';
+  import { mountAppShell } from './components/navbar.js';
+  import { showToast } from './components/toast.js';
+  import { openModal, confirmModal } from './components/modal.js';
+  import { renderTable } from './components/table.js';
+
+  let profile, content, customers = [];
+
+  (async function init() {
+    profile = await requireAuth(['manager']);
+    if (!profile) return;
+
+    content = await mountAppShell({ profile, pageTitle: 'Customers', activeKey: 'customers' });
+    await loadCustomers();
+    render();
+  })();
+
+  async function loadCustomers() {
+    const { data, error } = await supabase.from('customers').select('*').order('name');
+    if (error) { showToast(error.message, 'error'); return; }
+    customers = data || [];
+  }
+
+  function render() {
+    content.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1>Customers</h1>
+          <div class="page-subtitle">${customers.length} customer${customers.length === 1 ? '' : 's'} · trade debtors</div>
+        </div>
+        <button class="btn btn-primary" id="add-btn">+ Add customer</button>
+      </div>
+      <div class="panel" id="customers-table"></div>
+    `;
+
+    document.getElementById('add-btn').addEventListener('click', () => openCustomerModal());
+    renderTableView();
+  }
+
+  function renderTableView() {
+    renderTable(document.getElementById('customers-table'), [
+      { key: 'name', label: 'Name' },
+      { key: 'contact', label: 'Contact' },
+      { key: 'credit_limit', label: 'Credit limit', align: 'right', render: v => formatZAR(v) },
+      {
+        key: 'balance_owed', label: 'Balance owed', align: 'right',
+        render: (v, row) => `<span class="${Number(v) > Number(row.credit_limit) ? 'over-limit' : ''}">${formatZAR(v)}</span>`
+      },
+      {
+        key: 'id', label: '', align: 'right',
+        render: (_v, row) => `
+          <button class="btn btn-secondary" data-action="edit" data-id="${row.id}" style="padding:5px 10px; font-size:12px;">Edit</button>
+          <button class="btn btn-danger" data-action="delete" data-id="${row.id}" style="padding:5px 10px; font-size:12px;">Delete</button>
+        `
+      }
+    ], customers, { emptyMessage: 'No customers yet.' });
+
+    document.querySelectorAll('[data-action="edit"]').forEach(b => b.addEventListener('click', () => openCustomerModal(b.dataset.id)));
+    document.querySelectorAll('[data-action="delete"]').forEach(b => b.addEventListener('click', () => deleteCustomer(b.dataset.id)));
+  }
+
+  function openCustomerModal(customerId = null) {
+    const customer = customerId ? customers.find(c => c.id === customerId) : null;
+    const isEdit = !!customer;
+
+    openModal({
+      title: isEdit ? 'Edit customer' : 'Add customer',
+      confirmLabel: isEdit ? 'Save changes' : 'Add customer',
+      bodyHTML: `
+        <div class="field"><label for="c-name">Name</label><input type="text" id="c-name" value="${customer?.name || ''}" required /></div>
+        <div class="field"><label for="c-contact">Contact</label><input type="text" id="c-contact" value="${customer?.contact || ''}" /></div>
+        <div class="field"><label for="c-limit">Credit limit</label><input type="number" id="c-limit" class="mono-input" min="0" step="0.01" value="${customer?.credit_limit ?? 0}" /></div>
+        ${isEdit ? `<div class="field"><label for="c-balance">Balance owed</label><input type="number" id="c-balance" class="mono-input" step="0.01" value="${customer.balance_owed}" /><div class="field-hint">Manual override — normally updated automatically by sales and refunds.</div></div>` : ''}
+      `,
+      onConfirm: async () => {
+        const payload = {
+          name: document.getElementById('c-name').value.trim(),
+          contact: document.getElementById('c-contact').value.trim() || null,
+          credit_limit: Number(document.getElementById('c-limit').value) || 0
+        };
+        if (!payload.name) { showToast('Customer name is required', 'error'); throw new Error('validation'); }
+        if (isEdit) payload.balance_owed = Number(document.getElementById('c-balance').value) || 0;
+
+        const { error } = isEdit
+          ? await supabase.from('customers').update(payload).eq('id', customer.id)
+          : await supabase.from('customers').insert(payload);
+
+        if (error) { showToast(error.message, 'error'); throw error; }
+        showToast(isEdit ? 'Customer updated' : 'Customer added', 'success');
+        await loadCustomers();
+        render();
+      }
+    });
+  }
+
+  async function deleteCustomer(customerId) {
+    const customer = customers.find(c => c.id === customerId);
+    const ok = await confirmModal(`Delete "${customer.name}"? This can't be undone.`, { confirmLabel: 'Delete', danger: true });
+    if (!ok) return;
+
+    const { error } = await supabase.from('customers').delete().eq('id', customerId);
+    if (error) {
+      showToast(error.message.includes('violates foreign key') ? 'Can\'t delete — this customer has sales history.' : error.message, 'error');
+      return;
+    }
+    showToast('Customer deleted', 'success');
+    await loadCustomers();
+    render();
+  }
+</script>
+
+</body>
+</html>

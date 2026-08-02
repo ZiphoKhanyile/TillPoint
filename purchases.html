@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TillPoint — Purchases</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="components/components.css" />
+<style>
+  .line-item-row {
+    display: grid;
+    grid-template-columns: 1fr 90px 110px 32px;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 8px;
+  }
+  .line-item-row select, .line-item-row input { font-size: 13px; }
+  .line-item-remove {
+    background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 16px;
+  }
+  .line-item-remove:hover { color: var(--danger); }
+  .line-items-header {
+    display: grid;
+    grid-template-columns: 1fr 90px 110px 32px;
+    gap: 8px;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    margin-bottom: 6px;
+  }
+  .purchase-total-row {
+    display: flex; justify-content: space-between;
+    border-top: 2px dashed var(--border);
+    padding-top: 10px; margin-top: 10px;
+    font-family: var(--font-mono); font-weight: 700; font-size: 15px;
+  }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
+  @media (max-width: 600px) { .form-grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+
+<script type="module">
+  import { requireAuth, supabase, recordPurchase, formatZAR, formatDate } from './lib/supabase.js';
+  import { mountAppShell } from './components/navbar.js';
+  import { showToast } from './components/toast.js';
+  import { renderTable, statusBadge } from './components/table.js';
+
+  let profile, content;
+  let purchases = [], suppliers = [], products = [];
+  let lineItems = []; // { product_id, qty, unit_cost }
+  let viewMode = 'list'; // 'list' | 'new'
+
+  (async function init() {
+    profile = await requireAuth(['manager']);
+    if (!profile) return;
+
+    content = await mountAppShell({ profile, pageTitle: 'Purchases', activeKey: 'purchases' });
+    await loadData();
+    render();
+  })();
+
+  async function loadData() {
+    const [{ data: p }, { data: s }, { data: prods }] = await Promise.all([
+      supabase.from('purchases').select('*, suppliers(name)').order('date', { ascending: false }).order('created_at', { ascending: false }),
+      supabase.from('suppliers').select('id, name').order('name'),
+      supabase.from('products').select('id, name, cost_price').eq('active', true).order('name')
+    ]);
+    purchases = p || [];
+    suppliers = s || [];
+    products = prods || [];
+  }
+
+  function render() {
+    if (viewMode === 'new') {
+      renderNewPurchaseForm();
+    } else {
+      renderList();
+    }
+  }
+
+  function renderList() {
+    content.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1>Purchases</h1>
+          <div class="page-subtitle">Supplier deliveries / stock intake</div>
+        </div>
+        <button class="btn btn-primary" id="new-btn">+ Record purchase</button>
+      </div>
+      <div class="panel" id="purchases-table"></div>
+    `;
+
+    document.getElementById('new-btn').addEventListener('click', () => { viewMode = 'new'; lineItems = [{ product_id: '', qty: 1, unit_cost: 0 }]; render(); });
+
+    renderTable(document.getElementById('purchases-table'), [
+      { key: 'date', label: 'Date', render: v => formatDate(v) },
+      { key: 'suppliers', label: 'Supplier', render: v => v?.name || '—' },
+      { key: 'reference', label: 'Reference', render: v => v || '—' },
+      { key: 'total', label: 'Total', align: 'right', render: v => formatZAR(v) },
+      { key: 'status', label: 'Status', render: statusBadge },
+      { key: 'is_backdated', label: '', render: v => v ? '<span class="badge badge-neutral">historical</span>' : '' }
+    ], purchases, { emptyMessage: 'No purchases recorded yet.' });
+  }
+
+  function renderNewPurchaseForm() {
+    content.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1>Record purchase</h1>
+          <div class="page-subtitle">Increases stock and updates cost price</div>
+        </div>
+        <button class="btn btn-secondary" id="cancel-btn">Cancel</button>
+      </div>
+      <div class="panel">
+        <div class="form-grid">
+          <div class="field">
+            <label for="pu-supplier">Supplier</label>
+            <select id="pu-supplier">
+              <option value="">No supplier</option>
+              ${suppliers.map(s => `<option value="${s.id}">${s.name}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label for="pu-date">Date</label>
+            <input type="date" id="pu-date" value="${new Date().toISOString().slice(0, 10)}" max="${new Date().toISOString().slice(0, 10)}" />
+          </div>
+          <div class="field">
+            <label for="pu-reference">Reference</label>
+            <input type="text" id="pu-reference" placeholder="Delivery note / invoice #" />
+          </div>
+          <div class="field">
+            <label for="pu-paid-via">Paid via</label>
+            <select id="pu-paid-via">
+              <option value="on_account">On account (creditor)</option>
+              <option value="cash">Cash</option>
+              <option value="card">Card</option>
+            </select>
+          </div>
+        </div>
+
+        <h3 style="margin: 20px 0 10px; font-size: 14px;">Line items</h3>
+        <div class="line-items-header"><span>Product</span><span>Qty</span><span>Unit cost</span><span></span></div>
+        <div id="line-items-container"></div>
+        <button class="btn btn-secondary" id="add-line-btn" style="margin-top:6px;">+ Add line</button>
+
+        <div class="purchase-total-row"><span>Total</span><span id="purchase-total">${formatZAR(0)}</span></div>
+
+        <button class="btn btn-primary btn-block" id="submit-purchase-btn" style="margin-top:18px;">Record purchase</button>
+      </div>
+    `;
+
+    document.getElementById('cancel-btn').addEventListener('click', () => { viewMode = 'list'; render(); });
+    document.getElementById('add-line-btn').addEventListener('click', () => { lineItems.push({ product_id: '', qty: 1, unit_cost: 0 }); renderLineItems(); });
+    document.getElementById('submit-purchase-btn').addEventListener('click', submitPurchase);
+
+    renderLineItems();
+  }
+
+  function renderLineItems() {
+    const container = document.getElementById('line-items-container');
+    container.innerHTML = lineItems.map((line, idx) => `
+      <div class="line-item-row" data-idx="${idx}">
+        <select data-field="product_id">
+          <option value="">Select product…</option>
+          ${products.map(p => `<option value="${p.id}" ${line.product_id === p.id ? 'selected' : ''}>${p.name}</option>`).join('')}
+        </select>
+        <input type="number" data-field="qty" class="mono-input" min="0.001" step="0.001" value="${line.qty}" />
+        <input type="number" data-field="unit_cost" class="mono-input" min="0" step="0.01" value="${line.unit_cost}" />
+        <button type="button" class="line-item-remove" data-idx="${idx}" aria-label="Remove line">&times;</button>
+      </div>
+    `).join('');
+
+    container.querySelectorAll('select, input').forEach(el => {
+      el.addEventListener('change', (e) => {
+        const idx = Number(e.target.closest('.line-item-row').dataset.idx);
+        const field = e.target.dataset.field;
+        let value = e.target.value;
+        if (field === 'product_id') {
+          lineItems[idx].product_id = value;
+          const product = products.find(p => p.id === value);
+          if (product && Number(lineItems[idx].unit_cost) === 0) {
+            lineItems[idx].unit_cost = Number(product.cost_price) || 0;
+            renderLineItems();
+            return;
+          }
+        } else {
+          lineItems[idx][field] = Number(value) || 0;
+        }
+        updateTotal();
+      });
+    });
+
+    container.querySelectorAll('.line-item-remove').forEach(btn => {
+      btn.addEventListener('click', () => {
+        lineItems.splice(Number(btn.dataset.idx), 1);
+        if (lineItems.length === 0) lineItems.push({ product_id: '', qty: 1, unit_cost: 0 });
+        renderLineItems();
+      });
+    });
+
+    updateTotal();
+  }
+
+  function updateTotal() {
+    const total = lineItems.reduce((sum, l) => sum + (Number(l.qty) * Number(l.unit_cost)), 0);
+    const totalEl = document.getElementById('purchase-total');
+    if (totalEl) totalEl.textContent = formatZAR(total);
+  }
+
+  async function submitPurchase() {
+    const validLines = lineItems.filter(l => l.product_id && l.qty > 0 && l.unit_cost >= 0);
+    if (validLines.length === 0) {
+      showToast('Add at least one valid line item', 'error');
+      return;
+    }
+
+    const btn = document.getElementById('submit-purchase-btn');
+    btn.disabled = true;
+    btn.textContent = 'Saving…';
+
+    const { data: purchaseId, error } = await recordPurchase({
+      supplierId: document.getElementById('pu-supplier').value || null,
+      date: document.getElementById('pu-date').value,
+      reference: document.getElementById('pu-reference').value.trim() || null,
+      items: validLines.map(l => ({ product_id: l.product_id, qty: l.qty, unit_cost: l.unit_cost })),
+      paidVia: document.getElementById('pu-paid-via').value
+    });
+
+    if (error) {
+      showToast(error.message, 'error');
+      btn.disabled = false;
+      btn.textContent = 'Record purchase';
+      return;
+    }
+
+    showToast('Purchase recorded', 'success');
+    viewMode = 'list';
+    await loadData();
+    render();
+  }
+</script>
+
+</body>
+</html>

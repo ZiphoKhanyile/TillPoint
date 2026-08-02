@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TillPoint — Settings</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="components/components.css" />
+<style>
+  .settings-form { max-width: 560px; }
+  .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
+  @media (max-width: 600px) { .form-row { grid-template-columns: 1fr; } }
+  .toggle-row { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
+  .toggle-row input { width: auto; }
+  .locked-note {
+    background: var(--canvas);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    margin-top: 6px;
+  }
+</style>
+</head>
+<body>
+
+<script type="module">
+  import { requireAuth, supabase } from './lib/supabase.js';
+  import { mountAppShell } from './components/navbar.js';
+  import { showToast } from './components/toast.js';
+
+  let profile, content, settings;
+
+  (async function init() {
+    profile = await requireAuth(['manager']);
+    if (!profile) return;
+
+    content = await mountAppShell({ profile, pageTitle: 'Settings', activeKey: 'settings' });
+    await loadSettings();
+    render();
+  })();
+
+  async function loadSettings() {
+    const { data, error } = await supabase.from('business_settings').select('*').single();
+    if (error) { showToast(error.message, 'error'); return; }
+    settings = data;
+  }
+
+  function render() {
+    content.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1>Settings</h1>
+          <div class="page-subtitle">Business details used on receipts and invoices</div>
+        </div>
+      </div>
+
+      <div class="panel settings-form">
+        <div class="field">
+          <label for="s-name">Business name</label>
+          <input type="text" id="s-name" value="${settings.business_name || ''}" />
+        </div>
+        <div class="field">
+          <label for="s-logo">Logo URL</label>
+          <input type="text" id="s-logo" value="${settings.logo_url || ''}" placeholder="https://…" />
+        </div>
+        <div class="field">
+          <label for="s-address">Address</label>
+          <textarea id="s-address" rows="2">${settings.address || ''}</textarea>
+        </div>
+
+        <div class="toggle-row">
+          <input type="checkbox" id="s-vat-registered" ${settings.vat_registered ? 'checked' : ''} />
+          <label for="s-vat-registered" style="margin:0;">VAT registered</label>
+        </div>
+        <div class="field">
+          <label for="s-vat-number">VAT number</label>
+          <input type="text" id="s-vat-number" value="${settings.vat_number || ''}" />
+        </div>
+
+        <div class="form-row">
+          <div class="field">
+            <label for="s-invoice-prefix">Invoice prefix</label>
+            <input type="text" id="s-invoice-prefix" value="${settings.invoice_prefix || ''}" />
+          </div>
+          <div class="field">
+            <label for="s-invoice-next">Next invoice number</label>
+            <input type="number" id="s-invoice-next" class="mono-input" min="1" value="${settings.invoice_next_number}" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="field">
+            <label for="s-till-float">Default till float</label>
+            <input type="number" id="s-till-float" class="mono-input" min="0" step="0.01" value="${settings.default_till_float}" />
+          </div>
+          <div class="field">
+            <label for="s-variance-threshold">Till variance threshold</label>
+            <input type="number" id="s-variance-threshold" class="mono-input" min="0" step="0.01" value="${settings.variance_threshold}" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label>Opening balances</label>
+          <div class="locked-note">
+            ${settings.opening_balances_locked
+              ? `Locked in as of ${settings.go_live_date}. This is a one-time setup step — see Opening Balances / Import.`
+              : `Not yet set. Use Opening Balances / Import to record your go-live starting figures.`}
+          </div>
+        </div>
+
+        <button class="btn btn-primary" id="save-btn" style="margin-top:8px;">Save changes</button>
+      </div>
+    `;
+
+    document.getElementById('save-btn').addEventListener('click', save);
+  }
+
+  async function save() {
+    const payload = {
+      business_name: document.getElementById('s-name').value.trim(),
+      logo_url: document.getElementById('s-logo').value.trim() || null,
+      address: document.getElementById('s-address').value.trim() || null,
+      vat_registered: document.getElementById('s-vat-registered').checked,
+      vat_number: document.getElementById('s-vat-number').value.trim() || null,
+      invoice_prefix: document.getElementById('s-invoice-prefix').value.trim() || 'INV',
+      invoice_next_number: Number(document.getElementById('s-invoice-next').value) || 1,
+      default_till_float: Number(document.getElementById('s-till-float').value) || 0,
+      variance_threshold: Number(document.getElementById('s-variance-threshold').value) || 0
+    };
+
+    const btn = document.getElementById('save-btn');
+    btn.disabled = true;
+    btn.textContent = 'Saving…';
+
+    const { error } = await supabase.from('business_settings').update(payload).eq('id', settings.id);
+
+    if (error) {
+      showToast(error.message, 'error');
+      btn.disabled = false;
+      btn.textContent = 'Save changes';
+      return;
+    }
+
+    showToast('Settings saved', 'success');
+    await loadSettings();
+    render();
+  }
+</script>
+
+</body>
+</html>

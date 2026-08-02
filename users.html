@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TillPoint — Users</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="components/components.css" />
+</head>
+<body>
+
+<script type="module">
+  import { requireAuth, supabase, manageUser, formatDate } from './lib/supabase.js';
+  import { mountAppShell } from './components/navbar.js';
+  import { showToast } from './components/toast.js';
+  import { openModal, confirmModal } from './components/modal.js';
+  import { renderTable, statusBadge } from './components/table.js';
+
+  let profile, content;
+
+  (async function init() {
+    profile = await requireAuth(['manager']);
+    if (!profile) return;
+
+    content = await mountAppShell({ profile, pageTitle: 'Users', activeKey: 'users' });
+    render();
+  })();
+
+  async function render() {
+    content.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1>Users</h1>
+          <div class="page-subtitle">Manager and cashier accounts</div>
+        </div>
+        <button class="btn btn-primary" id="add-cashier-btn">+ Add cashier</button>
+      </div>
+      <div class="panel" id="users-table"></div>
+    `;
+
+    document.getElementById('add-cashier-btn').addEventListener('click', openAddCashierModal);
+
+    await loadUsers();
+  }
+
+  async function loadUsers() {
+    const { data: users, error } = await supabase
+      .from('profiles')
+      .select('*')
+      .order('role', { ascending: false }) // managers first
+      .order('full_name');
+
+    if (error) {
+      showToast(error.message, 'error');
+      return;
+    }
+
+    renderTable(document.getElementById('users-table'), [
+      { key: 'full_name', label: 'Name' },
+      { key: 'role', label: 'Role', render: v => `<span class="badge badge-neutral">${v}</span>` },
+      { key: 'active', label: 'Status', render: v => `<span class="badge ${v ? 'badge-success' : 'badge-danger'}">${v ? 'active' : 'inactive'}</span>` },
+      { key: 'created_at', label: 'Added', render: v => formatDate(v) },
+      {
+        key: 'id', label: '', align: 'right',
+        render: (_v, row) => row.role === 'cashier' ? `
+          <button class="btn btn-secondary" data-action="reset" data-id="${row.id}" data-name="${row.full_name}" style="padding:5px 10px; font-size:12px;">Reset password</button>
+          <button class="btn ${row.active ? 'btn-danger' : 'btn-secondary'}" data-action="toggle" data-id="${row.id}" data-name="${row.full_name}" data-active="${row.active}" style="padding:5px 10px; font-size:12px;">${row.active ? 'Deactivate' : 'Reactivate'}</button>
+        ` : ''
+      }
+    ], users, { emptyMessage: 'No users yet.' });
+
+    document.querySelectorAll('[data-action="reset"]').forEach(btn =>
+      btn.addEventListener('click', () => openResetPasswordModal(btn.dataset.id, btn.dataset.name)));
+    document.querySelectorAll('[data-action="toggle"]').forEach(btn =>
+      btn.addEventListener('click', () => toggleActive(btn.dataset.id, btn.dataset.name, btn.dataset.active === 'true')));
+  }
+
+  function openAddCashierModal() {
+    openModal({
+      title: 'Add cashier',
+      confirmLabel: 'Create account',
+      bodyHTML: `
+        <div class="field">
+          <label for="new-name">Full name</label>
+          <input type="text" id="new-name" required />
+        </div>
+        <div class="field">
+          <label for="new-email">Email</label>
+          <input type="email" id="new-email" required />
+        </div>
+        <div class="field">
+          <label for="new-password">Temporary password</label>
+          <input type="text" id="new-password" required />
+          <div class="field-hint">At least 8 characters. Share this with the cashier — they can change it later.</div>
+        </div>
+      `,
+      onConfirm: async () => {
+        const fullName = document.getElementById('new-name').value.trim();
+        const email = document.getElementById('new-email').value.trim();
+        const password = document.getElementById('new-password').value;
+
+        if (!fullName || !email || !password) {
+          showToast('All fields are required', 'error');
+          throw new Error('validation');
+        }
+
+        const { data, error } = await manageUser('create', { full_name: fullName, email, password });
+
+        if (error || data?.error) {
+          showToast(data?.error || error.message, 'error');
+          throw new Error('failed');
+        }
+
+        showToast(`${fullName} added as a cashier`, 'success');
+        await loadUsers();
+      }
+    });
+  }
+
+  function openResetPasswordModal(profileId, name) {
+    openModal({
+      title: `Reset password — ${name}`,
+      confirmLabel: 'Set new password',
+      bodyHTML: `
+        <div class="field">
+          <label for="reset-password">New password</label>
+          <input type="text" id="reset-password" required />
+          <div class="field-hint">At least 8 characters. Share this with ${name} directly.</div>
+        </div>
+      `,
+      onConfirm: async () => {
+        const newPassword = document.getElementById('reset-password').value;
+        if (!newPassword) {
+          showToast('Enter a new password', 'error');
+          throw new Error('validation');
+        }
+
+        const { data, error } = await manageUser('reset_password', { profile_id: profileId, new_password: newPassword });
+
+        if (error || data?.error) {
+          showToast(data?.error || error.message, 'error');
+          throw new Error('failed');
+        }
+
+        showToast(`Password reset for ${name}`, 'success');
+      }
+    });
+  }
+
+  async function toggleActive(profileId, name, currentlyActive) {
+    const verb = currentlyActive ? 'deactivate' : 'reactivate';
+    const ok = await confirmModal(
+      `${verb.charAt(0).toUpperCase() + verb.slice(1)} ${name}'s account?${currentlyActive ? ' They will no longer be able to log in.' : ''}`,
+      { confirmLabel: verb.charAt(0).toUpperCase() + verb.slice(1), danger: currentlyActive }
+    );
+    if (!ok) return;
+
+    const { data, error } = await manageUser('set_active', { profile_id: profileId, active: !currentlyActive });
+
+    if (error || data?.error) {
+      showToast(data?.error || error.message, 'error');
+      return;
+    }
+
+    showToast(`${name} ${currentlyActive ? 'deactivated' : 'reactivated'}`, 'success');
+    await loadUsers();
+  }
+</script>
+
+</body>
+</html>

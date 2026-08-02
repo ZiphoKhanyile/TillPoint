@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TillPoint — Suppliers</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="components/components.css" />
+</head>
+<body>
+
+<script type="module">
+  import { requireAuth, supabase, formatZAR } from './lib/supabase.js';
+  import { mountAppShell } from './components/navbar.js';
+  import { showToast } from './components/toast.js';
+  import { openModal, confirmModal } from './components/modal.js';
+  import { renderTable } from './components/table.js';
+
+  let profile, content, suppliers = [];
+
+  (async function init() {
+    profile = await requireAuth(['manager']);
+    if (!profile) return;
+
+    content = await mountAppShell({ profile, pageTitle: 'Suppliers', activeKey: 'suppliers' });
+    await loadSuppliers();
+    render();
+  })();
+
+  async function loadSuppliers() {
+    const { data, error } = await supabase.from('suppliers').select('*').order('name');
+    if (error) { showToast(error.message, 'error'); return; }
+    suppliers = data || [];
+  }
+
+  function render() {
+    content.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1>Suppliers</h1>
+          <div class="page-subtitle">${suppliers.length} supplier${suppliers.length === 1 ? '' : 's'}</div>
+        </div>
+        <button class="btn btn-primary" id="add-btn">+ Add supplier</button>
+      </div>
+      <div class="panel" id="suppliers-table"></div>
+    `;
+
+    document.getElementById('add-btn').addEventListener('click', () => openSupplierModal());
+    renderTableView();
+  }
+
+  function renderTableView() {
+    renderTable(document.getElementById('suppliers-table'), [
+      { key: 'name', label: 'Name' },
+      { key: 'contact', label: 'Contact person' },
+      { key: 'email', label: 'Email' },
+      { key: 'phone', label: 'Phone' },
+      { key: 'balance_owed', label: 'Balance owed', align: 'right', render: v => formatZAR(v) },
+      {
+        key: 'id', label: '', align: 'right',
+        render: (_v, row) => `
+          <button class="btn btn-secondary" data-action="edit" data-id="${row.id}" style="padding:5px 10px; font-size:12px;">Edit</button>
+          <button class="btn btn-danger" data-action="delete" data-id="${row.id}" style="padding:5px 10px; font-size:12px;">Delete</button>
+        `
+      }
+    ], suppliers, { emptyMessage: 'No suppliers yet.' });
+
+    document.querySelectorAll('[data-action="edit"]').forEach(b => b.addEventListener('click', () => openSupplierModal(b.dataset.id)));
+    document.querySelectorAll('[data-action="delete"]').forEach(b => b.addEventListener('click', () => deleteSupplier(b.dataset.id)));
+  }
+
+  function openSupplierModal(supplierId = null) {
+    const supplier = supplierId ? suppliers.find(s => s.id === supplierId) : null;
+    const isEdit = !!supplier;
+
+    openModal({
+      title: isEdit ? 'Edit supplier' : 'Add supplier',
+      confirmLabel: isEdit ? 'Save changes' : 'Add supplier',
+      bodyHTML: `
+        <div class="field"><label for="s-name">Name</label><input type="text" id="s-name" value="${supplier?.name || ''}" required /></div>
+        <div class="field"><label for="s-contact">Contact person</label><input type="text" id="s-contact" value="${supplier?.contact || ''}" /></div>
+        <div class="field"><label for="s-email">Email</label><input type="email" id="s-email" value="${supplier?.email || ''}" /></div>
+        <div class="field"><label for="s-phone">Phone</label><input type="text" id="s-phone" value="${supplier?.phone || ''}" /></div>
+        ${isEdit ? `<div class="field"><label for="s-balance">Balance owed</label><input type="number" id="s-balance" class="mono-input" step="0.01" value="${supplier.balance_owed}" /><div class="field-hint">Manual override — normally updated automatically by Purchases.</div></div>` : ''}
+      `,
+      onConfirm: async () => {
+        const payload = {
+          name: document.getElementById('s-name').value.trim(),
+          contact: document.getElementById('s-contact').value.trim() || null,
+          email: document.getElementById('s-email').value.trim() || null,
+          phone: document.getElementById('s-phone').value.trim() || null
+        };
+        if (!payload.name) { showToast('Supplier name is required', 'error'); throw new Error('validation'); }
+        if (isEdit) payload.balance_owed = Number(document.getElementById('s-balance').value) || 0;
+
+        const { error } = isEdit
+          ? await supabase.from('suppliers').update(payload).eq('id', supplier.id)
+          : await supabase.from('suppliers').insert(payload);
+
+        if (error) { showToast(error.message, 'error'); throw error; }
+        showToast(isEdit ? 'Supplier updated' : 'Supplier added', 'success');
+        await loadSuppliers();
+        render();
+      }
+    });
+  }
+
+  async function deleteSupplier(supplierId) {
+    const supplier = suppliers.find(s => s.id === supplierId);
+    const ok = await confirmModal(`Delete "${supplier.name}"? This can't be undone.`, { confirmLabel: 'Delete', danger: true });
+    if (!ok) return;
+
+    const { error } = await supabase.from('suppliers').delete().eq('id', supplierId);
+    if (error) {
+      showToast(error.message.includes('violates foreign key') ? 'Can\'t delete — this supplier has purchase history.' : error.message, 'error');
+      return;
+    }
+    showToast('Supplier deleted', 'success');
+    await loadSuppliers();
+    render();
+  }
+</script>
+
+</body>
+</html>

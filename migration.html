@@ -1,0 +1,570 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TillPoint — Opening Balances / Import</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="components/components.css" />
+<style>
+  .mig-tabs { display: flex; gap: 6px; margin-bottom: 20px; }
+  .mig-tab {
+    font-size: 13px; padding: 8px 14px; border-radius: var(--radius);
+    border: 1px solid var(--border); background: var(--panel); color: var(--text-muted); cursor: pointer;
+  }
+  .mig-tab.active { background: var(--slate); border-color: var(--slate); color: #fff; font-weight: 500; }
+
+  .locked-banner {
+    background: rgba(47,125,79,0.08); border: 1px solid rgba(47,125,79,0.3); color: var(--success);
+    border-radius: var(--radius); padding: 12px 16px; font-size: 13.5px; margin-bottom: 20px;
+  }
+
+  .mini-table { width: 100%; border-collapse: collapse; font-size: 13px; max-height: 280px; }
+  .mini-table th { text-align: left; font-size: 11px; text-transform: uppercase; color: var(--text-muted); padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  .mini-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  .mini-table input { padding: 5px 8px; font-size: 13px; }
+  .scroll-table { max-height: 280px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+
+  .summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin: 16px 0; }
+  .summary-mini { background: var(--canvas); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; }
+  .summary-mini .label { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.03em; }
+  .summary-mini .value { font-family: var(--font-mono); font-size: 15px; font-weight: 600; }
+
+  .import-block { margin-bottom: 36px; padding-bottom: 30px; border-bottom: 2px dashed var(--border); }
+  .import-block:last-child { border-bottom: none; }
+  .template-row { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; }
+
+  .preview-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .preview-table th { text-align: left; padding: 6px 8px; background: var(--canvas); position: sticky; top: 0; }
+  .preview-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  .preview-table tr.row-error { background: rgba(178,59,59,0.06); }
+  .preview-table .err-msg { color: var(--danger); font-size: 11.5px; }
+  .preview-scroll { max-height: 320px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); margin: 12px 0; }
+
+  .import-progress { font-size: 13px; color: var(--text-muted); margin-top: 10px; }
+</style>
+</head>
+<body>
+
+<script type="module">
+  import { requireAuth, supabase, recordOpeningBalance, completeSale, recordPurchase, recordExpense, formatZAR } from './lib/supabase.js';
+  import { mountAppShell } from './components/navbar.js';
+  import { showToast } from './components/toast.js';
+  import { confirmModal } from './components/modal.js';
+
+  import Papa from 'https://esm.sh/papaparse@5.4.1';
+
+  let profile, content, businessSettings;
+  let products = [], customers = [], suppliers = [], expenseCategories = [];
+  let activeTab = 'opening';
+  const today = new Date().toISOString().slice(0, 10);
+
+  // Opening balances working state
+  let stockInputs = {};    // product_id -> qty
+  let customerInputs = {}; // customer_id -> balance
+  let supplierInputs = {}; // supplier_id -> balance
+  let goLiveDate = today;
+  let cashBalance = 0, bankBalance = 0, shareCapital = 0, retainedEarnings = 0;
+
+  (async function init() {
+    profile = await requireAuth(['manager']);
+    if (!profile) return;
+
+    content = await mountAppShell({ profile, pageTitle: 'Opening Balances / Import', activeKey: 'migration' });
+    await loadData();
+    render();
+  })();
+
+  async function loadData() {
+    const [{ data: bs }, { data: prods }, { data: custs }, { data: sups }, { data: cats }] = await Promise.all([
+      supabase.from('business_settings').select('*').single(),
+      supabase.from('products').select('*').eq('active', true).order('name'),
+      supabase.from('customers').select('*').order('name'),
+      supabase.from('suppliers').select('*').order('name'),
+      supabase.from('chart_of_accounts').select('name').eq('type', 'expense').order('code')
+    ]);
+    businessSettings = bs;
+    products = prods || [];
+    customers = custs || [];
+    suppliers = sups || [];
+    expenseCategories = (cats || []).map(c => c.name);
+
+    products.forEach(p => { if (!(p.id in stockInputs)) stockInputs[p.id] = Number(p.stock_on_hand); });
+    customers.forEach(c => { if (!(c.id in customerInputs)) customerInputs[c.id] = Number(c.balance_owed); });
+    suppliers.forEach(s => { if (!(s.id in supplierInputs)) supplierInputs[s.id] = Number(s.balance_owed); });
+  }
+
+  function render() {
+    content.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1>Opening Balances / Import</h1>
+          <div class="page-subtitle">One-time setup — moving off spreadsheets and paper</div>
+        </div>
+      </div>
+      <div class="mig-tabs">
+        <button type="button" class="mig-tab${activeTab === 'opening' ? ' active' : ''}" data-tab="opening">Opening Balances</button>
+        <button type="button" class="mig-tab${activeTab === 'import' ? ' active' : ''}" data-tab="import">Historical Import</button>
+      </div>
+      <div id="mig-body"></div>
+    `;
+
+    document.querySelectorAll('.mig-tab').forEach(btn => btn.addEventListener('click', () => { activeTab = btn.dataset.tab; render(); }));
+
+    if (activeTab === 'opening') renderOpeningTab();
+    else renderImportTab();
+  }
+
+  // =====================================================================
+  // Tab 1: Opening Balances
+  // =====================================================================
+
+  function renderOpeningTab() {
+    const body = document.getElementById('mig-body');
+
+    if (businessSettings.opening_balances_locked) {
+      body.innerHTML = `
+        <div class="locked-banner">
+          ✓ Opening balances were locked in as of <strong>${businessSettings.go_live_date}</strong>. This is a one-time step and can't be re-run from here — if you need to correct something, it'll need a direct database change.
+        </div>
+      `;
+      return;
+    }
+
+    const inventoryValue = products.reduce((sum, p) => sum + (Number(stockInputs[p.id] ?? p.stock_on_hand) * Number(p.cost_price)), 0);
+    const debtorsTotal = customers.reduce((sum, c) => sum + Number(customerInputs[c.id] ?? c.balance_owed), 0);
+    const creditorsTotal = suppliers.reduce((sum, s) => sum + Number(supplierInputs[s.id] ?? s.balance_owed), 0);
+    const totalAssets = cashBalance + bankBalance + inventoryValue + debtorsTotal;
+    const totalEquityAndLiab = creditorsTotal + shareCapital + retainedEarnings;
+
+    body.innerHTML = `
+      <div class="panel" style="margin-bottom:20px; max-width:520px;">
+        <h3 style="margin-bottom:14px;">Go-live figures</h3>
+        <div class="field">
+          <label for="ob-golive">Go-live date</label>
+          <input type="date" id="ob-golive" value="${goLiveDate}" max="${today}" />
+        </div>
+        <div class="field"><label for="ob-cash">Cash balance</label><input type="number" id="ob-cash" class="mono-input" step="0.01" value="${cashBalance}" /></div>
+        <div class="field"><label for="ob-bank">Bank balance</label><input type="number" id="ob-bank" class="mono-input" step="0.01" value="${bankBalance}" /></div>
+        <div class="field"><label for="ob-share">Share capital</label><input type="number" id="ob-share" class="mono-input" step="0.01" value="${shareCapital}" /></div>
+        <div class="field"><label for="ob-retained">Retained earnings (from last AFS)</label><input type="number" id="ob-retained" class="mono-input" step="0.01" value="${retainedEarnings}" /></div>
+      </div>
+
+      <h3 style="margin-bottom:10px; font-size:15px;">Opening stock per product</h3>
+      <div class="panel scroll-table" style="margin-bottom:20px;">
+        <table class="mini-table"><thead><tr><th>Product</th><th style="text-align:right;">Opening qty</th></tr></thead>
+        <tbody>
+          ${products.map(p => `
+            <tr><td>${p.name}</td><td style="text-align:right;"><input type="number" class="mono-input stock-input" data-id="${p.id}" min="0" step="0.001" value="${stockInputs[p.id]}" style="width:100px; text-align:right;" /></td></tr>
+          `).join('') || '<tr><td colspan="2">No active products yet — add some in Inventory first.</td></tr>'}
+        </tbody></table>
+      </div>
+
+      <h3 style="margin-bottom:10px; font-size:15px;">Opening customer balances (debtors)</h3>
+      <div class="panel scroll-table" style="margin-bottom:20px;">
+        <table class="mini-table"><thead><tr><th>Customer</th><th style="text-align:right;">Owing</th></tr></thead>
+        <tbody>
+          ${customers.map(c => `
+            <tr><td>${c.name}</td><td style="text-align:right;"><input type="number" class="mono-input customer-input" data-id="${c.id}" step="0.01" value="${customerInputs[c.id]}" style="width:100px; text-align:right;" /></td></tr>
+          `).join('') || '<tr><td colspan="2">No customers yet.</td></tr>'}
+        </tbody></table>
+      </div>
+
+      <h3 style="margin-bottom:10px; font-size:15px;">Opening supplier balances (creditors)</h3>
+      <div class="panel scroll-table" style="margin-bottom:20px;">
+        <table class="mini-table"><thead><tr><th>Supplier</th><th style="text-align:right;">Owed</th></tr></thead>
+        <tbody>
+          ${suppliers.map(s => `
+            <tr><td>${s.name}</td><td style="text-align:right;"><input type="number" class="mono-input supplier-input" data-id="${s.id}" step="0.01" value="${supplierInputs[s.id]}" style="width:100px; text-align:right;" /></td></tr>
+          `).join('') || '<tr><td colspan="2">No suppliers yet.</td></tr>'}
+        </tbody></table>
+      </div>
+
+      <div class="panel" style="max-width:520px;">
+        <h3 style="margin-bottom:10px;">Preview</h3>
+        <div class="summary-grid">
+          <div class="summary-mini"><div class="label">Inventory value</div><div class="value">${formatZAR(inventoryValue)}</div></div>
+          <div class="summary-mini"><div class="label">Debtors</div><div class="value">${formatZAR(debtorsTotal)}</div></div>
+          <div class="summary-mini"><div class="label">Creditors</div><div class="value">${formatZAR(creditorsTotal)}</div></div>
+          <div class="summary-mini"><div class="label">Total assets</div><div class="value">${formatZAR(totalAssets)}</div></div>
+        </div>
+        <div class="field-hint" style="margin-bottom:14px;">
+          Assets (${formatZAR(totalAssets)}) vs Liabilities + Equity (${formatZAR(totalEquityAndLiab)})
+          ${Math.abs(totalAssets - totalEquityAndLiab) < 0.02 ? ' — balanced' : ' — these will not match exactly, and that is fine; Retained Earnings is your plug figure from the AFS.'}
+        </div>
+        <button class="btn btn-primary btn-block" id="lock-btn">Lock in opening balances</button>
+        <div class="field-hint" style="margin-top:8px;">This can only be done once. Double-check the figures above before confirming.</div>
+      </div>
+    `;
+
+    document.getElementById('ob-golive').addEventListener('change', e => goLiveDate = e.target.value);
+    document.getElementById('ob-cash').addEventListener('input', e => { cashBalance = Number(e.target.value) || 0; renderOpeningTab(); });
+    document.getElementById('ob-bank').addEventListener('input', e => { bankBalance = Number(e.target.value) || 0; renderOpeningTab(); });
+    document.getElementById('ob-share').addEventListener('input', e => { shareCapital = Number(e.target.value) || 0; renderOpeningTab(); });
+    document.getElementById('ob-retained').addEventListener('input', e => { retainedEarnings = Number(e.target.value) || 0; renderOpeningTab(); });
+
+    document.querySelectorAll('.stock-input').forEach(inp => inp.addEventListener('input', () => { stockInputs[inp.dataset.id] = Number(inp.value) || 0; refreshPreviewOnly(); }));
+    document.querySelectorAll('.customer-input').forEach(inp => inp.addEventListener('input', () => { customerInputs[inp.dataset.id] = Number(inp.value) || 0; refreshPreviewOnly(); }));
+    document.querySelectorAll('.supplier-input').forEach(inp => inp.addEventListener('input', () => { supplierInputs[inp.dataset.id] = Number(inp.value) || 0; refreshPreviewOnly(); }));
+
+    document.getElementById('lock-btn').addEventListener('click', lockOpeningBalances);
+  }
+
+  // Re-render only to refresh computed totals without losing input focus on every keystroke
+  // is a nice-to-have; for simplicity here we just re-render fully on blur-equivalent (input event
+  // still works fine for this scale of form — a handful of rows, not hundreds).
+  function refreshPreviewOnly() { renderOpeningTab(); }
+
+  async function lockOpeningBalances() {
+    if (!goLiveDate) { showToast('Go-live date is required', 'error'); return; }
+
+    const ok = await confirmModal(
+      `Lock in opening balances as of ${goLiveDate}? This is a one-time step and can't be undone from this page.`,
+      { confirmLabel: 'Lock it in', danger: false }
+    );
+    if (!ok) return;
+
+    const btn = document.getElementById('lock-btn');
+    btn.disabled = true;
+    btn.textContent = 'Saving…';
+
+    try {
+      await Promise.all(products.map(p =>
+        supabase.from('products').update({ stock_on_hand: stockInputs[p.id] }).eq('id', p.id)
+      ));
+      await Promise.all(customers.map(c =>
+        supabase.from('customers').update({ balance_owed: customerInputs[c.id] }).eq('id', c.id)
+      ));
+      await Promise.all(suppliers.map(s =>
+        supabase.from('suppliers').update({ balance_owed: supplierInputs[s.id] }).eq('id', s.id)
+      ));
+
+      const inventoryValue = products.reduce((sum, p) => sum + (Number(stockInputs[p.id]) * Number(p.cost_price)), 0);
+      const debtorsTotal = customers.reduce((sum, c) => sum + Number(customerInputs[c.id]), 0);
+      const creditorsTotal = suppliers.reduce((sum, s) => sum + Number(supplierInputs[s.id]), 0);
+
+      const { error } = await recordOpeningBalance({
+        goLiveDate,
+        cashBalance,
+        bankBalance,
+        openingInventoryValue: inventoryValue,
+        openingDebtors: debtorsTotal,
+        openingCreditors: creditorsTotal,
+        shareCapital,
+        retainedEarnings
+      });
+
+      if (error) {
+        showToast(error.message, 'error');
+        btn.disabled = false;
+        btn.textContent = 'Lock in opening balances';
+        return;
+      }
+
+      showToast('Opening balances locked in', 'success');
+      await loadData();
+      render();
+    } catch (err) {
+      showToast('Something went wrong saving opening balances — check your connection and try again.', 'error');
+      btn.disabled = false;
+      btn.textContent = 'Lock in opening balances';
+    }
+  }
+
+  // =====================================================================
+  // Tab 2: Historical Import
+  // =====================================================================
+
+  function renderImportTab() {
+    const body = document.getElementById('mig-body');
+    body.innerHTML = `
+      <div class="import-block">
+        <h3 style="margin-bottom:8px;">Historical sales</h3>
+        <p class="field-hint" style="margin-bottom:12px;">One row per sale (a single product each). Columns: <span class="mono">date, product_name, qty, unit_price, payment_method</span></p>
+        <div class="template-row">
+          <button class="btn btn-secondary" id="dl-sales-template">Download template</button>
+          <input type="file" id="sales-file" accept=".csv" />
+        </div>
+        <div id="sales-preview"></div>
+      </div>
+
+      <div class="import-block">
+        <h3 style="margin-bottom:8px;">Historical purchases &amp; expenses</h3>
+        <p class="field-hint" style="margin-bottom:12px;">One row per transaction. Columns: <span class="mono">type, date, name, product_name, qty, amount, paid_via, reference</span> — <span class="mono">type</span> is <span class="mono">purchase</span> or <span class="mono">expense</span>; for a purchase, <span class="mono">name</span> is the supplier and <span class="mono">product_name</span>/<span class="mono">qty</span> are required; for an expense, <span class="mono">name</span> is the category and <span class="mono">amount</span> is the total.</p>
+        <div class="template-row">
+          <button class="btn btn-secondary" id="dl-pe-template">Download template</button>
+          <input type="file" id="pe-file" accept=".csv" />
+        </div>
+        <div id="pe-preview"></div>
+      </div>
+    `;
+
+    document.getElementById('dl-sales-template').addEventListener('click', () => downloadTemplate(
+      'historical_sales_template.csv',
+      'date,product_name,qty,unit_price,payment_method\n2025-03-14,Black Label 750ml,2,89.99,cash\n'
+    ));
+    document.getElementById('dl-pe-template').addEventListener('click', () => downloadTemplate(
+      'historical_purchases_expenses_template.csv',
+      'type,date,name,product_name,qty,amount,paid_via,reference\npurchase,2025-03-10,ABC Distributors,Black Label 750ml,24,65.00,on_account,DN-1023\nexpense,2025-03-12,Bank Charges,,,45.50,bank_transfer,Monthly service fee\n'
+    ));
+
+    document.getElementById('sales-file').addEventListener('change', (e) => handleSalesFile(e.target.files[0]));
+    document.getElementById('pe-file').addEventListener('change', (e) => handlePeFile(e.target.files[0]));
+  }
+
+  function downloadTemplate(filename, csvContent) {
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  // ---- Historical sales -------------------------------------------------
+
+  let salesParsedRows = [];
+
+  function handleSalesFile(file) {
+    if (!file) return;
+    const productsByName = new Map(products.map(p => [p.name.toLowerCase(), p]));
+
+    Papa.parse(file, {
+      header: true,
+      skipEmptyLines: true,
+      complete: (results) => {
+        const requiredCols = ['date', 'product_name', 'qty', 'unit_price', 'payment_method'];
+        const actualCols = results.meta.fields || [];
+        const missing = requiredCols.filter(c => !actualCols.includes(c));
+        if (missing.length > 0) {
+          document.getElementById('sales-preview').innerHTML = `<div class="low-stock-banner" style="border-color:var(--danger); color:var(--danger); background:rgba(178,59,59,0.06);">Missing required column(s): ${missing.join(', ')}. Fix the file and re-upload — nothing was imported.</div>`;
+          salesParsedRows = [];
+          return;
+        }
+
+        salesParsedRows = results.data.map((row, idx) => {
+          const errors = [];
+          const date = (row.date || '').trim();
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) errors.push('Invalid date (use YYYY-MM-DD)');
+          else if (date > today) errors.push('Date is in the future');
+
+          const productName = (row.product_name || '').trim();
+          const product = productsByName.get(productName.toLowerCase());
+          if (!productName) errors.push('Missing product_name');
+          else if (!product) errors.push(`Product "${productName}" not found`);
+
+          const qty = parseFloat(row.qty);
+          if (!isFinite(qty) || qty <= 0) errors.push('qty must be a positive number');
+
+          const unitPrice = parseFloat(row.unit_price);
+          if (!isFinite(unitPrice) || unitPrice < 0) errors.push('unit_price must be non-negative');
+
+          const paymentMethod = (row.payment_method || '').trim().toLowerCase();
+          if (!['cash', 'card', 'on_account'].includes(paymentMethod)) errors.push('payment_method must be cash, card, or on_account');
+
+          return { rowNum: idx + 2, raw: row, errors, data: { date, product, qty, unitPrice, paymentMethod } };
+        });
+
+        renderSalesPreview();
+      }
+    });
+  }
+
+  function renderSalesPreview() {
+    const validCount = salesParsedRows.filter(r => r.errors.length === 0).length;
+    const invalidCount = salesParsedRows.length - validCount;
+
+    document.getElementById('sales-preview').innerHTML = `
+      <div class="field-hint" style="margin:10px 0;">${validCount} valid row(s), ${invalidCount} flagged — flagged rows will be skipped.</div>
+      <div class="preview-scroll">
+        <table class="preview-table">
+          <thead><tr><th>Row</th><th>Date</th><th>Product</th><th>Qty</th><th>Price</th><th>Method</th><th>Issues</th></tr></thead>
+          <tbody>
+            ${salesParsedRows.map(r => `
+              <tr class="${r.errors.length ? 'row-error' : ''}">
+                <td>${r.rowNum}</td><td>${r.raw.date}</td><td>${r.raw.product_name}</td><td>${r.raw.qty}</td><td>${r.raw.unit_price}</td><td>${r.raw.payment_method}</td>
+                <td class="err-msg">${r.errors.join('; ')}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
+      <button class="btn btn-primary" id="import-sales-btn" ${validCount === 0 ? 'disabled' : ''}>Import ${validCount} valid row(s)</button>
+      <div class="import-progress" id="sales-progress"></div>
+    `;
+
+    const btn = document.getElementById('import-sales-btn');
+    if (btn) btn.addEventListener('click', importSalesRows);
+  }
+
+  async function importSalesRows() {
+    const validRows = salesParsedRows.filter(r => r.errors.length === 0);
+    const btn = document.getElementById('import-sales-btn');
+    const progressEl = document.getElementById('sales-progress');
+    btn.disabled = true;
+
+    let success = 0, failed = 0, failMsgs = [];
+    for (let i = 0; i < validRows.length; i++) {
+      const r = validRows[i];
+      progressEl.textContent = `Importing ${i + 1} of ${validRows.length}…`;
+      const { error } = await completeSale({
+        shiftId: null,
+        customerId: null,
+        paymentMethod: r.data.paymentMethod,
+        items: [{ product_id: r.data.product.id, qty: r.data.qty, unit_price: r.data.unitPrice }],
+        isBackdated: true,
+        date: r.data.date
+      });
+      if (error) { failed++; failMsgs.push(`Row ${r.rowNum}: ${error.message}`); } else success++;
+    }
+
+    progressEl.innerHTML = `Done — ${success} imported, ${failed} failed.${failMsgs.length ? '<br>' + failMsgs.join('<br>') : ''}`;
+    showToast(`Imported ${success} historical sale(s)`, failed ? 'error' : 'success');
+    salesParsedRows = [];
+    await loadData();
+  }
+
+  // ---- Historical purchases & expenses -----------------------------------
+
+  let peParsedRows = [];
+
+  function handlePeFile(file) {
+    if (!file) return;
+    const productsByName = new Map(products.map(p => [p.name.toLowerCase(), p]));
+    const suppliersByName = new Map(suppliers.map(s => [s.name.toLowerCase(), s]));
+
+    Papa.parse(file, {
+      header: true,
+      skipEmptyLines: true,
+      complete: (results) => {
+        const requiredCols = ['type', 'date', 'name', 'product_name', 'qty', 'amount', 'paid_via', 'reference'];
+        const actualCols = results.meta.fields || [];
+        const missing = requiredCols.filter(c => !actualCols.includes(c));
+        if (missing.length > 0) {
+          document.getElementById('pe-preview').innerHTML = `<div class="low-stock-banner" style="border-color:var(--danger); color:var(--danger); background:rgba(178,59,59,0.06);">Missing required column(s): ${missing.join(', ')}. Fix the file and re-upload — nothing was imported.</div>`;
+          peParsedRows = [];
+          return;
+        }
+
+        peParsedRows = results.data.map((row, idx) => {
+          const errors = [];
+          const type = (row.type || '').trim().toLowerCase();
+          if (!['purchase', 'expense'].includes(type)) { errors.push('type must be purchase or expense'); return { rowNum: idx + 2, raw: row, errors, data: null }; }
+
+          const date = (row.date || '').trim();
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) errors.push('Invalid date (use YYYY-MM-DD)');
+          else if (date > today) errors.push('Date is in the future');
+
+          if (type === 'purchase') {
+            const productName = (row.product_name || '').trim();
+            const product = productsByName.get(productName.toLowerCase());
+            if (!productName) errors.push('Missing product_name');
+            else if (!product) errors.push(`Product "${productName}" not found`);
+
+            const qty = parseFloat(row.qty);
+            if (!isFinite(qty) || qty <= 0) errors.push('qty must be a positive number');
+
+            const amount = parseFloat(row.amount);
+            if (!isFinite(amount) || amount < 0) errors.push('amount (unit cost) must be non-negative');
+
+            const paidVia = (row.paid_via || '').trim().toLowerCase();
+            if (!['cash', 'card', 'on_account'].includes(paidVia)) errors.push('paid_via for a purchase must be cash, card, or on_account');
+
+            const supplierName = (row.name || '').trim();
+            const supplier = supplierName ? suppliersByName.get(supplierName.toLowerCase()) : null;
+            if (supplierName && !supplier) errors.push(`Supplier "${supplierName}" not found`);
+
+            return { rowNum: idx + 2, raw: row, errors, data: { type, date, product, qty, amount, paidVia, supplier, reference: (row.reference || '').trim() } };
+          } else {
+            const category = (row.name || '').trim();
+            if (!category) errors.push('Missing category (name column)');
+            else if (!expenseCategories.includes(category)) errors.push(`Category "${category}" doesn't match a known expense account`);
+
+            const amount = parseFloat(row.amount);
+            if (!isFinite(amount) || amount <= 0) errors.push('amount must be a positive number');
+
+            const paidVia = (row.paid_via || '').trim().toLowerCase();
+            if (!['cash', 'card', 'bank_transfer'].includes(paidVia)) errors.push('paid_via for an expense must be cash, card, or bank_transfer');
+
+            return { rowNum: idx + 2, raw: row, errors, data: { type, date, category, amount, paidVia, description: (row.reference || '').trim() } };
+          }
+        });
+
+        renderPePreview();
+      }
+    });
+  }
+
+  function renderPePreview() {
+    const validCount = peParsedRows.filter(r => r.errors.length === 0).length;
+    const invalidCount = peParsedRows.length - validCount;
+
+    document.getElementById('pe-preview').innerHTML = `
+      <div class="field-hint" style="margin:10px 0;">${validCount} valid row(s), ${invalidCount} flagged — flagged rows will be skipped.</div>
+      <div class="preview-scroll">
+        <table class="preview-table">
+          <thead><tr><th>Row</th><th>Type</th><th>Date</th><th>Name</th><th>Product</th><th>Qty</th><th>Amount</th><th>Paid via</th><th>Issues</th></tr></thead>
+          <tbody>
+            ${peParsedRows.map(r => `
+              <tr class="${r.errors.length ? 'row-error' : ''}">
+                <td>${r.rowNum}</td><td>${r.raw.type}</td><td>${r.raw.date}</td><td>${r.raw.name}</td><td>${r.raw.product_name || '—'}</td><td>${r.raw.qty || '—'}</td><td>${r.raw.amount}</td><td>${r.raw.paid_via}</td>
+                <td class="err-msg">${r.errors.join('; ')}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
+      <button class="btn btn-primary" id="import-pe-btn" ${validCount === 0 ? 'disabled' : ''}>Import ${validCount} valid row(s)</button>
+      <div class="import-progress" id="pe-progress"></div>
+    `;
+
+    const btn = document.getElementById('import-pe-btn');
+    if (btn) btn.addEventListener('click', importPeRows);
+  }
+
+  async function importPeRows() {
+    const validRows = peParsedRows.filter(r => r.errors.length === 0);
+    const btn = document.getElementById('import-pe-btn');
+    const progressEl = document.getElementById('pe-progress');
+    btn.disabled = true;
+
+    let success = 0, failed = 0, failMsgs = [];
+    for (let i = 0; i < validRows.length; i++) {
+      const r = validRows[i];
+      progressEl.textContent = `Importing ${i + 1} of ${validRows.length}…`;
+
+      let error;
+      if (r.data.type === 'purchase') {
+        ({ error } = await recordPurchase({
+          supplierId: r.data.supplier ? r.data.supplier.id : null,
+          date: r.data.date,
+          reference: r.data.reference || null,
+          items: [{ product_id: r.data.product.id, qty: r.data.qty, unit_cost: r.data.amount }],
+          paidVia: r.data.paidVia,
+          isBackdated: true
+        }));
+      } else {
+        ({ error } = await recordExpense({
+          date: r.data.date,
+          category: r.data.category,
+          description: r.data.description || null,
+          amount: r.data.amount,
+          paidVia: r.data.paidVia,
+          isBackdated: true
+        }));
+      }
+
+      if (error) { failed++; failMsgs.push(`Row ${r.rowNum}: ${error.message}`); } else success++;
+    }
+
+    progressEl.innerHTML = `Done — ${success} imported, ${failed} failed.${failMsgs.length ? '<br>' + failMsgs.join('<br>') : ''}`;
+    showToast(`Imported ${success} historical record(s)`, failed ? 'error' : 'success');
+    peParsedRows = [];
+    await loadData();
+  }
+</script>
+
+</body>
+</html>

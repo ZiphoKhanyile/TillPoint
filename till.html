@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TillPoint — Till</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="components/components.css" />
+<style>
+  .till-layout { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
+  @media (max-width: 900px) { .till-layout { grid-template-columns: 1fr; } }
+
+  .till-summary-row { display: flex; justify-content: space-between; font-size: 14px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+  .till-summary-row:last-child { border-bottom: none; }
+  .till-summary-row .label { color: var(--text-muted); }
+  .till-summary-row .value { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+  .variance-preview {
+    margin-top: 14px;
+    padding: 12px;
+    border-radius: var(--radius);
+    background: var(--canvas);
+    border: 1px solid var(--border);
+    font-size: 13px;
+  }
+  .variance-preview .amount { font-family: var(--font-mono); font-size: 18px; font-weight: 700; }
+  .variance-preview.ok .amount { color: var(--success); }
+  .variance-preview.over .amount { color: var(--danger); }
+
+  .section-title { margin: 28px 0 12px; font-size: 16px; }
+</style>
+</head>
+<body>
+
+<script type="module">
+  import { requireAuth, supabase, closeShift, formatZAR, formatDate } from './lib/supabase.js';
+  import { mountAppShell } from './components/navbar.js';
+  import { showToast } from './components/toast.js';
+  import { renderTable, statusBadge } from './components/table.js';
+
+  let profile, content, openShift, businessSettings, cashSalesTotal = 0;
+
+  (async function init() {
+    profile = await requireAuth(['manager', 'cashier']);
+    if (!profile) return;
+
+    content = await mountAppShell({ profile, pageTitle: 'Till', activeKey: 'till' });
+
+    await loadState();
+    render();
+  })();
+
+  async function loadState() {
+    const [{ data: bs }, { data: shift }] = await Promise.all([
+      supabase.from('business_settings').select('*').single(),
+      supabase.from('shifts').select('*').eq('cashier_id', profile.id).eq('status', 'open').order('opened_at', { ascending: false }).limit(1).maybeSingle()
+    ]);
+    businessSettings = bs;
+    openShift = shift;
+
+    if (openShift) {
+      const { data: cashSales } = await supabase
+        .from('sales')
+        .select('total')
+        .eq('shift_id', openShift.id)
+        .eq('payment_method', 'cash')
+        .eq('status', 'completed');
+      cashSalesTotal = (cashSales || []).reduce((sum, s) => sum + Number(s.total), 0);
+    }
+  }
+
+  async function render() {
+    content.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1>Till</h1>
+          <div class="page-subtitle">${openShift ? 'Currently open' : 'No till currently open'}</div>
+        </div>
+      </div>
+      <div class="till-layout">
+        <div class="panel" id="till-action-panel"></div>
+        <div class="panel" id="till-status-panel"></div>
+      </div>
+      <h3 class="section-title">Your recent shifts</h3>
+      <div class="panel" id="till-history"></div>
+    `;
+
+    if (openShift) {
+      renderOpenState();
+    } else {
+      renderClosedState();
+    }
+
+    await renderHistory();
+  }
+
+  // ---- No till open: show "open till" form -----------------------------
+
+  function renderClosedState() {
+    document.getElementById('till-status-panel').innerHTML = `
+      <h3 style="margin-bottom:12px;">Status</h3>
+      <p style="color:var(--text-muted); font-size:13.5px;">You don't have a till open. Open one below to start ringing up sales on the POS screen.</p>
+    `;
+
+    const actionPanel = document.getElementById('till-action-panel');
+    actionPanel.innerHTML = `
+      <h3 style="margin-bottom:16px;">Open till</h3>
+      <div class="field">
+        <label for="opening-float">Opening float</label>
+        <input type="number" id="opening-float" class="mono-input" min="0" step="0.01" value="${businessSettings.default_till_float}" />
+        <div class="field-hint">The cash amount you're starting your drawer with.</div>
+      </div>
+      <button class="btn btn-primary btn-block" id="open-till-btn">Open till</button>
+    `;
+
+    document.getElementById('open-till-btn').addEventListener('click', async () => {
+      const floatInput = document.getElementById('opening-float');
+      const value = Number(floatInput.value);
+      if (isNaN(value) || value < 0) {
+        showToast('Enter a valid opening float', 'error');
+        return;
+      }
+      const btn = document.getElementById('open-till-btn');
+      btn.disabled = true;
+      btn.textContent = 'Opening…';
+
+      const { data, error } = await supabase
+        .from('shifts')
+        .insert({ cashier_id: profile.id, opening_float: value })
+        .select()
+        .single();
+
+      if (error) {
+        showToast(error.message, 'error');
+        btn.disabled = false;
+        btn.textContent = 'Open till';
+        return;
+      }
+
+      openShift = data;
+      cashSalesTotal = 0;
+      showToast('Till opened', 'success');
+      render();
+    });
+  }
+
+  // ---- Till open: show live status + "close till" form -------------------
+
+  function renderOpenState() {
+    const expected = Number(openShift.opening_float) + cashSalesTotal;
+
+    document.getElementById('till-status-panel').innerHTML = `
+      <h3 style="margin-bottom:12px;">Status</h3>
+      <div class="till-summary-row"><span class="label">Opened</span><span class="value">${new Date(openShift.opened_at).toLocaleString('en-ZA')}</span></div>
+      <div class="till-summary-row"><span class="label">Opening float</span><span class="value">${formatZAR(openShift.opening_float)}</span></div>
+      <div class="till-summary-row"><span class="label">Cash sales so far</span><span class="value">${formatZAR(cashSalesTotal)}</span></div>
+      <div class="till-summary-row"><span class="label">Expected in drawer</span><span class="value">${formatZAR(expected)}</span></div>
+      <button class="btn btn-secondary" id="refresh-btn" style="margin-top:14px;">Refresh</button>
+    `;
+    document.getElementById('refresh-btn').addEventListener('click', async () => {
+      await loadState();
+      renderOpenState();
+      showToast('Refreshed', 'default', 1500);
+    });
+
+    const actionPanel = document.getElementById('till-action-panel');
+    actionPanel.innerHTML = `
+      <h3 style="margin-bottom:16px;">Close till</h3>
+      <div class="field">
+        <label for="counted-cash">Counted cash</label>
+        <input type="number" id="counted-cash" class="mono-input" min="0" step="0.01" placeholder="0.00" />
+        <div class="field-hint">Count your drawer and enter the total here.</div>
+      </div>
+      <div id="variance-preview"></div>
+      <div class="field" id="note-field" style="display:none; margin-top:14px;">
+        <label for="close-note">Note (required — variance exceeds the ${formatZAR(businessSettings.variance_threshold)} threshold)</label>
+        <textarea id="close-note" rows="2"></textarea>
+      </div>
+      <button class="btn btn-primary btn-block" id="close-till-btn" style="margin-top:14px;">Close till</button>
+    `;
+
+    const countedInput = document.getElementById('counted-cash');
+    countedInput.addEventListener('input', () => updateVariancePreview(expected));
+
+    document.getElementById('close-till-btn').addEventListener('click', () => submitCloseTill(expected));
+  }
+
+  function updateVariancePreview(expected) {
+    const counted = Number(document.getElementById('counted-cash').value);
+    const previewEl = document.getElementById('variance-preview');
+    const noteField = document.getElementById('note-field');
+
+    if (document.getElementById('counted-cash').value === '' || isNaN(counted)) {
+      previewEl.innerHTML = '';
+      noteField.style.display = 'none';
+      return;
+    }
+
+    const variance = counted - expected;
+    const overThreshold = Math.abs(variance) > Number(businessSettings.variance_threshold);
+
+    previewEl.innerHTML = `
+      <div class="variance-preview ${overThreshold ? 'over' : 'ok'}">
+        Variance: <span class="amount">${variance >= 0 ? '+' : ''}${formatZAR(variance)}</span>
+        ${overThreshold ? ' — a note is required to close' : ' — within threshold'}
+      </div>
+    `;
+
+    noteField.style.display = overThreshold ? 'block' : 'none';
+  }
+
+  async function submitCloseTill(expected) {
+    const countedInput = document.getElementById('counted-cash');
+    const counted = Number(countedInput.value);
+    if (countedInput.value === '' || isNaN(counted) || counted < 0) {
+      showToast('Enter the counted cash amount', 'error');
+      return;
+    }
+
+    const note = document.getElementById('close-note') ? document.getElementById('close-note').value.trim() : '';
+
+    const btn = document.getElementById('close-till-btn');
+    btn.disabled = true;
+    btn.textContent = 'Closing…';
+
+    const { data, error } = await closeShift({ shiftId: openShift.id, countedCash: counted, note: note || null });
+
+    if (error) {
+      showToast(error.message, 'error');
+      btn.disabled = false;
+      btn.textContent = 'Close till';
+      // reveal the note field in case the server rejected it for a missing note
+      document.getElementById('note-field').style.display = 'block';
+      return;
+    }
+
+    showToast(`Till closed — variance ${formatZAR(data.variance)}`, Math.abs(data.variance) > Number(businessSettings.variance_threshold) ? 'error' : 'success');
+
+    openShift = null;
+    cashSalesTotal = 0;
+    render();
+  }
+
+  // ---- History -------------------------------------------------------------
+
+  async function renderHistory() {
+    const { data: shifts } = await supabase
+      .from('shifts')
+      .select('*')
+      .eq('cashier_id', profile.id)
+      .order('opened_at', { ascending: false })
+      .limit(10);
+
+    const container = document.getElementById('till-history');
+
+    renderTable(container, [
+      { key: 'opened_at', label: 'Opened', render: v => formatDate(v) },
+      { key: 'opening_float', label: 'Float', align: 'right', render: v => formatZAR(v) },
+      { key: 'counted_cash', label: 'Counted', align: 'right', render: v => v == null ? '—' : formatZAR(v) },
+      { key: 'variance', label: 'Variance', align: 'right', render: v => v == null ? '—' : formatZAR(v) },
+      { key: 'status', label: 'Status', render: statusBadge }
+    ], shifts || [], { emptyMessage: 'No shift history yet.' });
+  }
+</script>
+
+</body>
+</html>

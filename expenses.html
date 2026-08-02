@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TillPoint — Expenses</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="components/components.css" />
+</head>
+<body>
+
+<script type="module">
+  import { requireAuth, supabase, recordExpense, formatZAR, formatDate } from './lib/supabase.js';
+  import { mountAppShell } from './components/navbar.js';
+  import { showToast } from './components/toast.js';
+  import { openModal } from './components/modal.js';
+  import { renderTable } from './components/table.js';
+
+  let profile, content;
+  let expenses = [], expenseCategories = [];
+
+  (async function init() {
+    profile = await requireAuth(['manager']);
+    if (!profile) return;
+
+    content = await mountAppShell({ profile, pageTitle: 'Expenses', activeKey: 'expenses' });
+    await loadData();
+    render();
+  })();
+
+  async function loadData() {
+    const [{ data: exp }, { data: cats }] = await Promise.all([
+      supabase.from('expenses').select('*').order('date', { ascending: false }).order('created_at', { ascending: false }),
+      supabase.from('chart_of_accounts').select('name').eq('type', 'expense').order('code')
+    ]);
+    expenses = exp || [];
+    expenseCategories = (cats || []).map(c => c.name);
+  }
+
+  function render() {
+    const total = expenses.reduce((sum, e) => sum + Number(e.amount), 0);
+
+    content.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1>Expenses</h1>
+          <div class="page-subtitle">${expenses.length} logged · ${formatZAR(total)} total</div>
+        </div>
+        <button class="btn btn-primary" id="add-btn">+ Log expense</button>
+      </div>
+      <div class="panel" id="expenses-table"></div>
+    `;
+
+    document.getElementById('add-btn').addEventListener('click', openExpenseModal);
+
+    renderTable(document.getElementById('expenses-table'), [
+      { key: 'date', label: 'Date', render: v => formatDate(v) },
+      { key: 'category', label: 'Category' },
+      { key: 'description', label: 'Description', render: v => v || '—' },
+      { key: 'amount', label: 'Amount', align: 'right', render: v => formatZAR(v) },
+      { key: 'paid_via', label: 'Paid via', render: v => v.replace('_', ' ') },
+      { key: 'is_backdated', label: '', render: v => v ? '<span class="badge badge-neutral">historical</span>' : '' }
+    ], expenses, { emptyMessage: 'No expenses logged yet.' });
+  }
+
+  function openExpenseModal() {
+    openModal({
+      title: 'Log expense',
+      confirmLabel: 'Save expense',
+      bodyHTML: `
+        <div class="field">
+          <label for="e-date">Date</label>
+          <input type="date" id="e-date" value="${new Date().toISOString().slice(0, 10)}" max="${new Date().toISOString().slice(0, 10)}" />
+        </div>
+        <div class="field">
+          <label for="e-category">Category</label>
+          <select id="e-category">
+            ${expenseCategories.map(c => `<option value="${c}">${c}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field">
+          <label for="e-description">Description</label>
+          <input type="text" id="e-description" placeholder="Optional detail" />
+        </div>
+        <div class="field">
+          <label for="e-amount">Amount</label>
+          <input type="number" id="e-amount" class="mono-input" min="0.01" step="0.01" required />
+        </div>
+        <div class="field">
+          <label for="e-paid-via">Paid via</label>
+          <select id="e-paid-via">
+            <option value="cash">Cash</option>
+            <option value="card">Card</option>
+            <option value="bank_transfer">Bank transfer</option>
+          </select>
+        </div>
+      `,
+      onConfirm: async () => {
+        const amount = Number(document.getElementById('e-amount').value);
+        if (!amount || amount <= 0) {
+          showToast('Enter a valid amount', 'error');
+          throw new Error('validation');
+        }
+
+        const { error } = await recordExpense({
+          date: document.getElementById('e-date').value,
+          category: document.getElementById('e-category').value,
+          description: document.getElementById('e-description').value.trim() || null,
+          amount,
+          paidVia: document.getElementById('e-paid-via').value
+        });
+
+        if (error) { showToast(error.message, 'error'); throw error; }
+
+        showToast('Expense logged', 'success');
+        await loadData();
+        render();
+      }
+    });
+  }
+</script>
+
+</body>
+</html>

@@ -1,0 +1,519 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TillPoint — POS</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="components/components.css" />
+<style>
+  /* ---- POS-specific layout -------------------------------------------- */
+  .pos-layout {
+    display: grid;
+    grid-template-columns: 1fr 360px;
+    gap: 20px;
+    align-items: start;
+  }
+  @media (max-width: 1100px) {
+    .pos-layout { grid-template-columns: 1fr; }
+  }
+
+  .pos-search-row { display: flex; gap: 10px; margin-bottom: 14px; }
+  .pos-search-row input { flex: 1; }
+
+  .category-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 16px; }
+  .category-tab {
+    font-size: 12.5px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+  .category-tab.active { background: var(--slate); color: #fff; border-color: var(--slate); }
+
+  .product-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 10px;
+  }
+  .product-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px;
+    cursor: pointer;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: border-color 0.12s ease;
+  }
+  .product-card:hover { border-color: var(--copper); }
+  .product-card:disabled { opacity: 0.45; cursor: not-allowed; }
+  .product-card .p-name { font-size: 13.5px; font-weight: 500; line-height: 1.3; }
+  .product-card .p-price { font-family: var(--font-mono); font-size: 14px; color: var(--copper-dark); }
+  .product-card .p-stock { font-size: 11px; color: var(--text-muted); }
+
+  .empty-till-state {
+    text-align: center;
+    padding: 60px 20px;
+  }
+  .empty-till-state h2 { margin-bottom: 8px; }
+  .empty-till-state p { color: var(--text-muted); margin: 0 0 20px; }
+
+  /* ---- Cart panel --------------------------------------------------------- */
+  .cart-panel { position: sticky; top: 20px; }
+  .cart-lines { max-height: 320px; overflow-y: auto; margin-bottom: 12px; }
+  .cart-line {
+    display: grid;
+    grid-template-columns: 1fr auto auto auto;
+    gap: 8px;
+    align-items: center;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+  }
+  .cart-line .cl-name { line-height: 1.25; }
+  .cart-line .cl-sub { font-size: 11px; color: var(--text-muted); }
+  .cart-line .cl-qty-group { display: flex; align-items: center; gap: 4px; }
+  .cart-line .cl-qty-group button {
+    width: 22px; height: 22px; border-radius: 4px; border: 1px solid var(--border);
+    background: var(--panel); cursor: pointer; font-size: 13px; line-height: 1;
+  }
+  .cart-line .cl-qty { width: 34px; text-align: center; padding: 2px; font-family: var(--font-mono); }
+  .cart-line .cl-price { width: 64px; padding: 2px 4px; font-family: var(--font-mono); text-align: right; }
+  .cart-line .cl-remove { background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 15px; }
+  .cart-line .cl-remove:hover { color: var(--danger); }
+
+  .cart-empty { text-align: center; padding: 30px 10px; color: var(--text-muted); font-size: 13px; }
+
+  .cart-totals { border-top: 2px dashed var(--border); padding-top: 10px; margin-bottom: 14px; }
+  .cart-totals .row { display: flex; justify-content: space-between; font-size: 13.5px; padding: 3px 0; }
+  .cart-totals .row.total { font-size: 16px; font-weight: 700; font-family: var(--font-mono); padding-top: 6px; }
+
+  .payment-methods { display: flex; gap: 8px; margin-bottom: 12px; }
+  .payment-methods button {
+    flex: 1; padding: 9px; border-radius: var(--radius); border: 1px solid var(--border);
+    background: var(--panel); font-size: 13px; cursor: pointer;
+  }
+  .payment-methods button.active { background: var(--copper); border-color: var(--copper); color: #fff; font-weight: 500; }
+
+  /* ---- Receipt --------------------------------------------------------------- */
+  #receipt-print-area { display: none; }
+  .receipt-body { font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6; }
+  .receipt-body .r-center { text-align: center; }
+  .receipt-body .r-divider { border-top: 1px dashed #999; margin: 8px 0; }
+  .receipt-body .r-row { display: flex; justify-content: space-between; }
+  .receipt-body .r-total { font-weight: 700; font-size: 14px; }
+
+  @media print {
+    body * { visibility: hidden; }
+    #receipt-print-area, #receipt-print-area * { visibility: visible; }
+    #receipt-print-area { display: block; position: absolute; top: 0; left: 0; width: 300px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="receipt-print-area"></div>
+
+<script type="module">
+  import { requireAuth, supabase, completeSale, formatZAR, formatDate } from './lib/supabase.js';
+  import { mountAppShell } from './components/navbar.js';
+  import { showToast } from './components/toast.js';
+
+  const VAT_RATE = 0.15;
+
+  let profile, content, openShift, businessSettings;
+  let products = [];
+  let categories = [];
+  let customers = [];
+  let activeCategory = 'all';
+  let searchTerm = '';
+  let paymentMethod = 'cash';
+  let selectedCustomerId = null;
+  let checkoutInProgress = false;
+
+  const cartMap = new Map(); // product_id -> { product, qty, unitPrice }
+
+  (async function init() {
+    profile = await requireAuth(['manager', 'cashier']);
+    if (!profile) return;
+
+    content = await mountAppShell({ profile, pageTitle: 'Point of Sale', activeKey: 'pos' });
+
+    const [{ data: bs }, { data: shift }] = await Promise.all([
+      supabase.from('business_settings').select('*').single(),
+      supabase.from('shifts').select('*').eq('cashier_id', profile.id).eq('status', 'open').order('opened_at', { ascending: false }).limit(1).maybeSingle()
+    ]);
+
+    businessSettings = bs;
+    openShift = shift;
+
+    if (!openShift) {
+      renderNoTillState();
+      return;
+    }
+
+    await loadCatalog();
+    renderPosScreen();
+  })();
+
+  function renderNoTillState() {
+    content.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1>Point of Sale</h1>
+          <div class="page-subtitle">No till is open for you right now</div>
+        </div>
+      </div>
+      <div class="panel empty-till-state">
+        <h2>Open your till to start selling</h2>
+        <p>You need an open shift before you can ring up sales.</p>
+        <a class="btn btn-primary" href="till.html">Go to Till</a>
+      </div>
+    `;
+  }
+
+  async function loadCatalog() {
+    const [{ data: cats }, { data: prods }, { data: custs }] = await Promise.all([
+      supabase.from('categories').select('*').order('name'),
+      supabase.from('products').select('*, categories(name, vat_applicable)').eq('active', true).order('name'),
+      supabase.from('customers').select('id, name').order('name')
+    ]);
+    categories = cats || [];
+    products = prods || [];
+    customers = custs || [];
+  }
+
+  async function refreshProducts() {
+    const { data } = await supabase.from('products').select('*, categories(name, vat_applicable)').eq('active', true).order('name');
+    products = data || [];
+    renderProductGrid();
+  }
+
+  function renderPosScreen() {
+    content.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1>Point of Sale</h1>
+          <div class="page-subtitle">Till open since ${new Date(openShift.opened_at).toLocaleTimeString('en-ZA', { hour: '2-digit', minute: '2-digit' })} · Float ${formatZAR(openShift.opening_float)}</div>
+        </div>
+      </div>
+      <div class="pos-layout">
+        <div>
+          <div class="pos-search-row">
+            <input type="text" id="pos-search" placeholder="Search or scan a barcode…" autofocus />
+          </div>
+          <div class="category-tabs" id="category-tabs"></div>
+          <div class="product-grid" id="product-grid"></div>
+        </div>
+        <div class="panel cart-panel">
+          <h3 style="margin-bottom:12px;">Cart</h3>
+          <div class="cart-lines" id="cart-lines"></div>
+          <div class="cart-totals" id="cart-totals"></div>
+          <div class="payment-methods" id="payment-methods">
+            <button type="button" data-method="cash" class="active">Cash</button>
+            <button type="button" data-method="card">Card</button>
+            <button type="button" data-method="on_account">On Account</button>
+          </div>
+          <div class="field" id="customer-field" style="display:none;">
+            <label for="customer-select">Customer</label>
+            <select id="customer-select">
+              <option value="">Select a customer…</option>
+              ${customers.map(c => `<option value="${c.id}">${c.name}</option>`).join('')}
+            </select>
+          </div>
+          <button class="btn btn-primary btn-block" id="checkout-btn">Complete sale</button>
+        </div>
+      </div>
+    `;
+
+    renderCategoryTabs();
+    renderProductGrid();
+    renderCart();
+
+    document.getElementById('pos-search').addEventListener('input', (e) => {
+      searchTerm = e.target.value.trim().toLowerCase();
+      renderProductGrid();
+    });
+    document.getElementById('pos-search').addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      const filtered = getFilteredProducts();
+      if (filtered.length === 1) {
+        addToCart(filtered[0]);
+        e.target.value = '';
+        searchTerm = '';
+        renderProductGrid();
+      }
+    });
+
+    document.getElementById('payment-methods').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-method]');
+      if (!btn) return;
+      paymentMethod = btn.dataset.method;
+      document.querySelectorAll('#payment-methods button').forEach(b => b.classList.toggle('active', b === btn));
+      document.getElementById('customer-field').style.display = paymentMethod === 'on_account' ? 'block' : 'none';
+      updateCheckoutState();
+    });
+
+    document.getElementById('customer-select').addEventListener('change', (e) => {
+      selectedCustomerId = e.target.value || null;
+      updateCheckoutState();
+    });
+
+    document.getElementById('checkout-btn').addEventListener('click', checkout);
+  }
+
+  function renderCategoryTabs() {
+    const tabs = document.getElementById('category-tabs');
+    const all = [{ id: 'all', name: 'All' }, ...categories];
+    tabs.innerHTML = all.map(c =>
+      `<button type="button" class="category-tab${c.id === activeCategory ? ' active' : ''}" data-cat="${c.id}">${c.name}</button>`
+    ).join('');
+    tabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('.category-tab');
+      if (!btn) return;
+      activeCategory = btn.dataset.cat;
+      renderCategoryTabs();
+      renderProductGrid();
+    });
+  }
+
+  function getFilteredProducts() {
+    return products.filter(p => {
+      const matchesCategory = activeCategory === 'all' || p.category_id === activeCategory;
+      const haystack = `${p.name} ${p.sku || ''} ${p.barcode || ''}`.toLowerCase();
+      const matchesSearch = !searchTerm || haystack.includes(searchTerm);
+      return matchesCategory && matchesSearch;
+    });
+  }
+
+  function renderProductGrid() {
+    const grid = document.getElementById('product-grid');
+    const filtered = getFilteredProducts();
+    if (filtered.length === 0) {
+      grid.innerHTML = `<div class="tp-table-empty">No products match.</div>`;
+      return;
+    }
+    grid.innerHTML = filtered.map(p => `
+      <button type="button" class="product-card" data-id="${p.id}" ${p.stock_on_hand <= 0 ? 'disabled' : ''}>
+        <div class="p-name">${p.name}</div>
+        <div class="p-price">${formatZAR(p.sell_price)}</div>
+        <div class="p-stock">${p.stock_on_hand <= 0 ? 'Out of stock' : `${p.stock_on_hand} in stock`}</div>
+      </button>
+    `).join('');
+    grid.querySelectorAll('.product-card').forEach(card => {
+      card.addEventListener('click', () => {
+        const product = products.find(p => p.id === card.dataset.id);
+        if (product) addToCart(product);
+      });
+    });
+  }
+
+  function addToCart(product) {
+    const existing = cartMap.get(product.id);
+    const currentQty = existing ? existing.qty : 0;
+    if (currentQty + 1 > product.stock_on_hand) {
+      showToast(`Not enough stock for ${product.name}`, 'error');
+      return;
+    }
+    if (existing) {
+      existing.qty += 1;
+    } else {
+      cartMap.set(product.id, { product, qty: 1, unitPrice: Number(product.sell_price) });
+    }
+    renderCart();
+  }
+
+  function changeQty(productId, delta) {
+    const line = cartMap.get(productId);
+    if (!line) return;
+    const newQty = line.qty + delta;
+    if (newQty <= 0) {
+      cartMap.delete(productId);
+    } else if (newQty > line.product.stock_on_hand) {
+      showToast('Not enough stock', 'error');
+      return;
+    } else {
+      line.qty = newQty;
+    }
+    renderCart();
+  }
+
+  function setUnitPrice(productId, value) {
+    const line = cartMap.get(productId);
+    if (!line) return;
+    const v = Number(value);
+    line.unitPrice = isNaN(v) || v < 0 ? 0 : v;
+    renderCart();
+  }
+
+  function removeLine(productId) {
+    cartMap.delete(productId);
+    renderCart();
+  }
+
+  function computeTotals() {
+    let subtotal = 0, vatAmount = 0, total = 0;
+    for (const { product, qty, unitPrice } of cartMap.values()) {
+      const lineTotal = Math.round(qty * unitPrice * 100) / 100;
+      const vatApplicable = product.categories ? product.categories.vat_applicable : true;
+      const lineVat = (businessSettings.vat_registered && vatApplicable)
+        ? Math.round(lineTotal * VAT_RATE / (1 + VAT_RATE) * 100) / 100
+        : 0;
+      subtotal += lineTotal - lineVat;
+      vatAmount += lineVat;
+      total += lineTotal;
+    }
+    return { subtotal, vatAmount, total };
+  }
+
+  function renderCart() {
+    const linesEl = document.getElementById('cart-lines');
+    if (!linesEl) return; // not on the POS screen (e.g. no-till state)
+
+    if (cartMap.size === 0) {
+      linesEl.innerHTML = `<div class="cart-empty">Cart is empty — tap a product to add it.</div>`;
+    } else {
+      linesEl.innerHTML = Array.from(cartMap.entries()).map(([id, line]) => `
+        <div class="cart-line" data-id="${id}">
+          <div>
+            <div class="cl-name">${line.product.name}</div>
+            <div class="cl-sub">${formatZAR(line.unitPrice)} each</div>
+          </div>
+          <div class="cl-qty-group">
+            <button type="button" data-action="dec">−</button>
+            <span class="cl-qty">${line.qty}</span>
+            <button type="button" data-action="inc">+</button>
+          </div>
+          <input class="cl-price mono-input" type="number" min="0" step="0.01" value="${line.unitPrice}" data-action="price" />
+          <button type="button" class="cl-remove" data-action="remove" aria-label="Remove">&times;</button>
+        </div>
+      `).join('');
+
+      linesEl.querySelectorAll('.cart-line').forEach(row => {
+        const id = row.dataset.id;
+        row.querySelector('[data-action="dec"]').addEventListener('click', () => changeQty(id, -1));
+        row.querySelector('[data-action="inc"]').addEventListener('click', () => changeQty(id, 1));
+        row.querySelector('[data-action="remove"]').addEventListener('click', () => removeLine(id));
+        row.querySelector('[data-action="price"]').addEventListener('change', (e) => setUnitPrice(id, e.target.value));
+      });
+    }
+
+    const { subtotal, vatAmount, total } = computeTotals();
+    document.getElementById('cart-totals').innerHTML = `
+      <div class="row"><span>Subtotal</span><span class="mono">${formatZAR(subtotal)}</span></div>
+      <div class="row"><span>VAT</span><span class="mono">${formatZAR(vatAmount)}</span></div>
+      <div class="row total"><span>Total</span><span>${formatZAR(total)}</span></div>
+    `;
+
+    updateCheckoutState();
+  }
+
+  function updateCheckoutState() {
+    const btn = document.getElementById('checkout-btn');
+    if (!btn) return;
+    const needsCustomer = paymentMethod === 'on_account' && !selectedCustomerId;
+    btn.disabled = cartMap.size === 0 || needsCustomer || checkoutInProgress;
+  }
+
+  async function checkout() {
+    if (cartMap.size === 0 || checkoutInProgress) return;
+    if (paymentMethod === 'on_account' && !selectedCustomerId) {
+      showToast('Select a customer for an on-account sale', 'error');
+      return;
+    }
+
+    checkoutInProgress = true;
+    const btn = document.getElementById('checkout-btn');
+    btn.disabled = true;
+    btn.textContent = 'Processing…';
+
+    const lineSnapshot = Array.from(cartMap.values());
+    const items = lineSnapshot.map(l => ({ product_id: l.product.id, qty: l.qty, unit_price: l.unitPrice }));
+
+    const { data: saleId, error } = await completeSale({
+      shiftId: openShift.id,
+      customerId: paymentMethod === 'on_account' ? selectedCustomerId : null,
+      paymentMethod,
+      items
+    });
+
+    if (error) {
+      showToast(error.message, 'error');
+      checkoutInProgress = false;
+      btn.disabled = false;
+      btn.textContent = 'Complete sale';
+      return;
+    }
+
+    const { data: sale } = await supabase.from('sales').select('*').eq('id', saleId).single();
+
+    showReceiptModal(sale, lineSnapshot);
+
+    cartMap.clear();
+    paymentMethod = 'cash';
+    selectedCustomerId = null;
+    checkoutInProgress = false;
+
+    await refreshProducts();
+    renderPosScreen();
+    showToast(`Sale ${sale.invoice_number} completed`, 'success');
+  }
+
+  function showReceiptModal(sale, lines) {
+    const customer = customers.find(c => c.id === sale.customer_id);
+    const html = `
+      <div class="receipt-body">
+        <div class="r-center"><strong>${businessSettings.business_name || 'TillPoint'}</strong></div>
+        ${businessSettings.address ? `<div class="r-center">${businessSettings.address}</div>` : ''}
+        ${businessSettings.vat_registered && businessSettings.vat_number ? `<div class="r-center">VAT No: ${businessSettings.vat_number}</div>` : ''}
+        <div class="r-divider"></div>
+        <div class="r-row"><span>Invoice</span><span>${sale.invoice_number}</span></div>
+        <div class="r-row"><span>Date</span><span>${formatDate(sale.date)}</span></div>
+        <div class="r-row"><span>Cashier</span><span>${profile.full_name}</span></div>
+        ${customer ? `<div class="r-row"><span>Customer</span><span>${customer.name}</span></div>` : ''}
+        <div class="r-divider"></div>
+        ${lines.map(l => `
+          <div class="r-row"><span>${l.qty} x ${l.product.name}</span><span>${formatZAR(l.qty * l.unitPrice)}</span></div>
+        `).join('')}
+        <div class="r-divider"></div>
+        <div class="r-row"><span>Subtotal</span><span>${formatZAR(sale.subtotal)}</span></div>
+        <div class="r-row"><span>VAT</span><span>${formatZAR(sale.vat_amount)}</span></div>
+        <div class="r-row r-total"><span>Total</span><span>${formatZAR(sale.total)}</span></div>
+        <div class="r-row"><span>Paid via</span><span>${sale.payment_method.replace('_', ' ')}</span></div>
+        <div class="r-divider"></div>
+        <div class="r-center">Thank you</div>
+      </div>
+    `;
+
+    document.getElementById('receipt-print-area').innerHTML = html;
+
+    const backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop';
+    backdrop.innerHTML = `
+      <div class="modal-box" style="max-width:340px;">
+        <div class="modal-header"><h3>Sale complete</h3><button class="modal-close" type="button">&times;</button></div>
+        <div class="modal-body">${html}</div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" type="button" data-action="close">New sale</button>
+          <button class="btn btn-primary" type="button" data-action="print">Print</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(backdrop);
+    const close = () => backdrop.remove();
+    backdrop.querySelector('.modal-close').addEventListener('click', close);
+    backdrop.querySelector('[data-action="close"]').addEventListener('click', close);
+    backdrop.querySelector('[data-action="print"]').addEventListener('click', () => window.print());
+    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
+  }
+</script>
+
+</body>
+</html>
