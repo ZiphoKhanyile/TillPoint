@@ -55,8 +55,6 @@
 </head>
 <body>
 
-<div id="report-print-area"></div>
-
 <script type="module">
   import { requireAuth, supabase, formatZAR, formatDate } from './lib/supabase.js';
   import { mountAppShell } from './components/navbar.js';
@@ -73,6 +71,24 @@
 
   let dailyDate = today;
   let incomeRange = { start: yearStart, end: yearEnd };
+
+  // PostgREST caps unbounded selects at 1000 rows by default. Any period with
+  // more than ~200 sales blows past that (each sale writes 4-5 ledger rows),
+  // silently truncating Income Statement / Balance Sheet / Cash Flow data.
+  // This fetches in pages until everything is retrieved.
+  async function fetchAllLedgerEntries(queryBuilderFn) {
+    const pageSize = 1000;
+    let page = 0;
+    let allRows = [];
+    while (true) {
+      const { data, error } = await queryBuilderFn(supabase).range(page * pageSize, (page + 1) * pageSize - 1);
+      if (error) return { data: null, error };
+      allRows = allRows.concat(data || []);
+      if (!data || data.length < pageSize) break;
+      page++;
+    }
+    return { data: allRows, error: null };
+  }
   let balanceAsOf = today;
   let cashFlowRange = { start: yearStart, end: yearEnd };
 
@@ -88,6 +104,13 @@
     if (!profile) return;
 
     content = await mountAppShell({ profile, pageTitle: 'Reports', activeKey: 'reports' });
+
+    // mountAppShell() replaces document.body.innerHTML, so the print area
+    // must be appended *after* the shell mounts, not hardcoded in <body> above.
+    const printArea = document.createElement('div');
+    printArea.id = 'report-print-area';
+    document.body.appendChild(printArea);
+
     const { data: bs } = await supabase.from('business_settings').select('*').single();
     businessSettings = bs;
 
@@ -279,11 +302,13 @@
     document.getElementById('inc-start').addEventListener('change', (e) => { incomeRange.start = e.target.value; renderIncomeTab(); });
     document.getElementById('inc-end').addEventListener('change', (e) => { incomeRange.end = e.target.value; renderIncomeTab(); });
 
-    const { data: entries, error } = await supabase
+    const { data: entries, error } = await fetchAllLedgerEntries(sb => sb
       .from('ledger_entries')
       .select('debit, credit, chart_of_accounts(code, name, type)')
       .gte('date', incomeRange.start)
-      .lte('date', incomeRange.end);
+      .lte('date', incomeRange.end)
+      .order('id')
+    );
 
     if (error) { showToast(error.message, 'error'); return; }
 
@@ -348,10 +373,12 @@
     `;
     document.getElementById('bal-asof').addEventListener('change', (e) => { balanceAsOf = e.target.value; renderBalanceTab(); });
 
-    const { data: entries, error } = await supabase
+    const { data: entries, error } = await fetchAllLedgerEntries(sb => sb
       .from('ledger_entries')
       .select('debit, credit, chart_of_accounts(code, name, type)')
-      .lte('date', balanceAsOf);
+      .lte('date', balanceAsOf)
+      .order('id')
+    );
 
     if (error) { showToast(error.message, 'error'); return; }
 
@@ -452,12 +479,14 @@
     const { data: accounts } = await supabase.from('chart_of_accounts').select('id, code').in('code', ['1000', '1010']);
     const cashAccountIds = (accounts || []).map(a => a.id);
 
-    const { data: entries, error } = await supabase
+    const { data: entries, error } = await fetchAllLedgerEntries(sb => sb
       .from('ledger_entries')
       .select('debit, credit, source_type')
       .in('account_id', cashAccountIds)
       .gte('date', cashFlowRange.start)
-      .lte('date', cashFlowRange.end);
+      .lte('date', cashFlowRange.end)
+      .order('id')
+    );
 
     if (error) { showToast(error.message, 'error'); return; }
 
