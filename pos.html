@@ -119,8 +119,6 @@
 </head>
 <body>
 
-<div id="receipt-print-area"></div>
-
 <script type="module">
   import { requireAuth, supabase, completeSale, formatZAR, formatDate } from './lib/supabase.js';
   import { mountAppShell } from './components/navbar.js';
@@ -145,6 +143,12 @@
     if (!profile) return;
 
     content = await mountAppShell({ profile, pageTitle: 'Point of Sale', activeKey: 'pos' });
+
+    // mountAppShell() replaces document.body.innerHTML, so the print area
+    // must be appended *after* the shell mounts, not hardcoded in <body> above.
+    const printArea = document.createElement('div');
+    printArea.id = 'receipt-print-area';
+    document.body.appendChild(printArea);
 
     const [{ data: bs }, { data: shift }] = await Promise.all([
       supabase.from('business_settings').select('*').single(),
@@ -454,8 +458,6 @@
 
     const { data: sale } = await supabase.from('sales').select('*').eq('id', saleId).single();
 
-    showReceiptModal(sale, lineSnapshot);
-
     cartMap.clear();
     paymentMethod = 'cash';
     selectedCustomerId = null;
@@ -464,6 +466,13 @@
     await refreshProducts();
     renderPosScreen();
     showToast(`Sale ${sale.invoice_number} completed`, 'success');
+
+    try {
+      showReceiptModal(sale, lineSnapshot);
+    } catch (e) {
+      console.error('Receipt modal failed to render:', e);
+      showToast('Sale saved, but the receipt could not be displayed', 'error');
+    }
   }
 
   function showReceiptModal(sale, lines) {
